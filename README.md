@@ -206,17 +206,53 @@ Full options: [CLI reference](https://zenedgex.in/lamport/docs/reference/cli/).
 
 ```mermaid
 flowchart LR
-    A[HF config] --> C[Cost model]
-    B[Machine file] --> C
-    W[Workload] --> C
-    C --> X[Split search<br/>exact pruning]
-    X --> P[Placement MILP<br/>HiGHS]
-    P --> R[Plan + analysis]
-    R --> E1[vLLM / SGLang command]
-    R --> E2[Sizing · export · report]
+    subgraph IN["1 · Describe"]
+        direction TB
+        M["🤗 HF config<br/><sub>layers · MoE · MLA · KV heads</sub>"]
+        H["🖥️ Machine file<br/><sub>tiers · links · peaks, each sourced</sub>"]
+        W["📈 Workload<br/><sub>lengths · arrivals · expert skew</sub>"]
+        K["🎚️ Calibration<br/><sub>public, or your measurements</sub>"]
+    end
+
+    subgraph CORE["2 · Decide  (Rust core, lamport-core)"]
+        direction TB
+        C["Cost model<br/><sub>layerwise · dataflow · in-memory compute</sub>"]
+        S["Split search<br/><sub>TP · DP · PP · EP, lower-bound pruning</sub>"]
+        P["Placement MILP<br/><sub>weights · experts · KV across tiers (HiGHS)</sub>"]
+        Q["Serving simulator<br/><sub>TTFT · TPOT under load</sub>"]
+        C --> S --> P --> Q
+    end
+
+    subgraph OUT["3 · Use"]
+        direction TB
+        R["Plan + analysis<br/><sub>bottleneck · bound gap · ties · $/Mtok</sub>"]
+        E["vLLM / SGLang launch<br/><sub>lamport serve</sub>"]
+        Z["Sizing<br/><sub>cheapest machine · frontier · silicon cost</sub>"]
+        X["Exports and reports<br/><sub>Shardy · DTensor · vendor-neutral</sub>"]
+    end
+
+    V["4 · Verify<br/><sub>lamport bench ab<br/>on your hardware</sub>"]
+
+    IN --> CORE --> OUT
+    E --> V
+    V -. "lamport calibrate fit" .-> K
+
+    classDef box fill:#f3f8ec,stroke:#3F6B12,color:#1c3009
+    classDef core fill:#3F6B12,stroke:#1c3009,color:#ffffff
+    classDef verify fill:#fff7e0,stroke:#b8860b,color:#5a4300
+    class M,H,W,K,R,E,Z,X box
+    class C,S,P,Q core
+    class V verify
 ```
 
-One analytic cost model covers GPUs, dataflow chips (SN40L) and in-memory compute (Corsair), in a Rust core checked against a NumPy reference to 1e-9. Planning Kimi-K2 (1T parameters) on 1,024 GPUs takes about 3 s on a laptop. [Architecture](docs/architecture.md) · [cost model](docs/design/cost-model.md).
+| Step | What happens |
+|---|---|
+| **1 · Describe** | A model is built from its Hugging Face config, with exact parameter counts. Hardware is a YAML machine file: memory tiers, links and compute peaks, each with a cited source and a confidence label. Workloads come from public traces (Azure, Mooncake). A calibration is optional: `--calibration public` uses one fitted to published results, or fit your own. |
+| **2 · Decide** | One analytic cost model prices a decode or prefill step on any split. The search enumerates TP/DP/PP/EP and prunes with proven lower bounds, so the best split is kept. A MILP places weights, experts and KV across tiers. A trace simulator predicts TTFT and TPOT under load. Options within the model's error band are reported as ties. |
+| **3 · Use** | Every plan explains where its time goes and how far it is from the bound. `lamport serve` launches it on vLLM or SGLang with allow-listed flags. `lamport size` finds the cheapest machine for a latency target, before silicon exists. |
+| **4 · Verify** | `lamport bench ab` runs the plan against the engine's default on the same devices, with 95% confidence intervals. Measurements feed `lamport calibrate fit`, which tightens the next plan. |
+
+**Under the hood:** a Rust core with a Python CLI and API, checked against an independent NumPy reference to 1e-9 on every change. Planning Kimi-K2 (1T parameters) on 1,024 GPUs takes about 3 s on a laptop. Lamport never compiles kernels and never changes model math. More: [architecture](docs/architecture.md) · [cost model](docs/design/cost-model.md) · [machine files](docs/design/machine-file.md).
 
 **Hardware:** 8× H100, H200, B200, A100, MI300X, MI325X, MI355X · L40S, H100 PCIe · Gaudi 3 · TPU v6e · d-Matrix Corsair · SambaNova SN40L · Tenstorrent Blackhole · FuriosaAI RNGD · Rebellions Rebel100. `lamport detect` writes a file for any NVIDIA or AMD host. [All machines](https://zenedgex.in/lamport/docs/hardware/).
 
