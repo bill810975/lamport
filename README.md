@@ -219,6 +219,26 @@ Full options: [CLI reference](https://zenedgex.in/lamport/docs/reference/cli/).
 
 **Models:** any Hugging Face config in the Llama, Mistral, Qwen 2/3/3.5/Next, Mixtral, Gemma 2/3, gpt-oss, DeepSeek V2/V3 and Kimi-K2 families, including MoE, MLA, sliding-window and linear attention.
 
+## For accelerator vendors
+
+Lamport connects to your hardware through the **HAL**, a small interface you implement over your own runtime. You keep your compiler, kernels and engine plugin; Lamport adds planning, sizing and calibration on top.
+
+<img src=".github/assets/hal.svg" alt="How accelerator vendors connect through the HAL: Lamport's planner, calibration and vendor-neutral export talk to your backend in process or isolated behind lamport hal-serve; L0 is describe, metrics and estimate, L1 adds reserve, release, compile, load and run; lamport hal-conformance gates each level; your engine plugin keeps serving; vendor data stays in a private workspace" width="100%">
+
+| Level | You implement | You get | Effort |
+|---|---|---|---|
+| **L0** | `describe`, `metrics`, `estimate` (optional) | Pre-silicon and customer sizing, calibration from your measurements, checked predictions, the vendor-neutral plan export | About one engineer-week |
+| **L1** | + `reserve`/`release`, `compile`, `load`/`run` | Lamport's per-tier memory budgets applied by your compiler, as hints with a reported result | Depends on your compiler; scoped in a pilot |
+
+```sh
+lamport vendor init ~/acme-lamport --name acme-x1 --from machines/fractile-like.yaml   # private workspace
+lamport hal-conformance acme_hal:fixture --remote -o results.json                    # 12 checks, isolated
+lamport hal-serve acme_hal:fixture --listen tcp:127.0.0.1:7700                       # serve your backend
+lamport plan ... --export acme-x1.export.json                                        # plan for your compiler
+```
+
+A reference backend over a machine file passes L0 and L1, in process and through the socket. Guides: [vendor guide](docs/vendor-guide.md) · [HAL spec](docs/hal.md) · [pilots](docs/pilot.md).
+
 ## Evidence
 
 Predictions are uncalibrated by default; calibrations fitted to published results ship for six GPU nodes. Everything is in the [accuracy statement](docs/accuracy.md), including what didn't work.
