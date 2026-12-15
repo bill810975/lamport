@@ -204,46 +204,7 @@ Full options: [CLI reference](https://zenedgex.in/lamport/docs/reference/cli/).
 
 ## How it works
 
-```mermaid
-flowchart LR
-    subgraph IN["1 · Describe"]
-        direction TB
-        M["🤗 HF config<br/><sub>layers · MoE · MLA · KV heads</sub>"]
-        H["🖥️ Machine file<br/><sub>tiers · links · peaks, each sourced</sub>"]
-        W["📈 Workload<br/><sub>lengths · arrivals · expert skew</sub>"]
-        K["🎚️ Calibration<br/><sub>public, or your measurements</sub>"]
-    end
-
-    subgraph CORE["2 · Decide  (Rust core, lamport-core)"]
-        direction TB
-        C["Cost model<br/><sub>layerwise · dataflow · in-memory compute</sub>"]
-        S["Split search<br/><sub>TP · DP · PP · EP, lower-bound pruning</sub>"]
-        P["Placement MILP<br/><sub>weights · experts · KV across tiers (HiGHS)</sub>"]
-        Q["Serving simulator<br/><sub>TTFT · TPOT under load</sub>"]
-        C --> S --> P --> Q
-    end
-
-    subgraph OUT["3 · Use"]
-        direction TB
-        R["Plan + analysis<br/><sub>bottleneck · bound gap · ties · $/Mtok</sub>"]
-        E["vLLM / SGLang launch<br/><sub>lamport serve</sub>"]
-        Z["Sizing<br/><sub>cheapest machine · frontier · silicon cost</sub>"]
-        X["Exports and reports<br/><sub>Shardy · DTensor · vendor-neutral</sub>"]
-    end
-
-    V["4 · Verify<br/><sub>lamport bench ab<br/>on your hardware</sub>"]
-
-    IN --> CORE --> OUT
-    E --> V
-    V -. "lamport calibrate fit" .-> K
-
-    classDef box fill:#f3f8ec,stroke:#3F6B12,color:#1c3009
-    classDef core fill:#3F6B12,stroke:#1c3009,color:#ffffff
-    classDef verify fill:#fff7e0,stroke:#b8860b,color:#5a4300
-    class M,H,W,K,R,E,Z,X box
-    class C,S,P,Q core
-    class V verify
-```
+<img src=".github/assets/how-it-works.svg" alt="How Lamport works: describe the model, machine, workload and calibration; the Rust core models costs, searches splits, places memory and simulates load; use the plan to launch engines, size hardware and export; verify with bench ab and feed measurements back through calibrate fit" width="100%">
 
 | Step | What happens |
 |---|---|
