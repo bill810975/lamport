@@ -101,19 +101,21 @@ fn divisors(n: u32) -> Vec<u32> {
     (1..=n).filter(|d| n.is_multiple_of(*d)).collect()
 }
 
-/// Splits with KV heads splitting evenly (or replicated a whole number of times),
-/// `tp·dp·pp = devices`, `pp ≤ layers`, `G | batch` and `G ≤ pp`; EP splits also over the
-/// redundant-replica options whose slots divide evenly. O(d(n)³·|groups|·|redundant|).
+/// Splits whose TP splits every whole-unit dimension of every layer group evenly
+/// ([`Inventory::tp_units`]: query heads, KV heads or a whole number of their copies,
+/// linear-attention heads, MLP and expert intermediates), `tp·dp·pp = devices`, `pp ≤ layers`,
+/// `G | batch` and `G ≤ pp`; EP splits also over the redundant-replica options whose slots
+/// divide evenly. O(d(n)³·|groups|·|redundant| + d(n)·|units|).
 pub fn candidates(model: &Inventory, base: &Plan, space: &SplitSpace, batch: usize) -> Vec<Plan> {
-    let first = &model.layers[0];
     let moe = model.layers.iter().any(|l| l.moe.is_some());
     let experts = model.layers.iter().find_map(|l| l.moe.map(|m| m.experts));
     #[allow(clippy::cast_possible_truncation)]
     let n_layers = model.layers.len() as u32;
     let mut out = Vec::new();
     for tp in divisors(space.devices) {
-        let kvh = first.kv_heads;
-        if kvh > 0 && (if tp <= kvh { kvh % tp } else { tp % kvh }) != 0 {
+        let legal = |ep: bool| model.tp_units.iter().all(|u| u.admits(tp, ep));
+        let (dense_ok, ep_ok) = (legal(false), moe && legal(true));
+        if !dense_ok && !ep_ok {
             continue;
         }
         let rest = space.devices / tp;
@@ -127,10 +129,12 @@ pub fn candidates(model: &Inventory, base: &Plan, space: &SplitSpace, batch: usi
             if pp > n_layers || space.max_pp.is_some_and(|m| pp > m) {
                 continue;
             }
-            let eps: &[bool] = if moe && space.allow_ep && tp * dp > 1 {
-                &[false, true]
-            } else {
-                &[false]
+            let can_ep = moe && space.allow_ep && tp * dp > 1 && ep_ok;
+            let eps: &[bool] = match (dense_ok, can_ep) {
+                (true, true) => &[false, true],
+                (true, false) => &[false],
+                (false, true) => &[true],
+                (false, false) => &[],
             };
             for &ep in eps {
                 let groups: Vec<u32> = if pp > 1 {

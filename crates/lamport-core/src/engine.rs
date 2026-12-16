@@ -255,6 +255,19 @@ impl EngineLaunch {
             );
         }
 
+        // vLLM pads the vocabulary to a multiple of 64, then refuses a TP that doesn't divide it
+        // (`vocab_parallel_embedding.py`, `pad_vocab_size` and `divide`); SGLang pads to 64·TP.
+        if engine == Engine::Vllm {
+            let padded = cm.model.vocab.div_ceil(64) * 64;
+            if !padded.is_multiple_of(u64::from(tp.max(1))) {
+                realisable = false;
+                unrealised.push(format!(
+                    "vocabulary: vLLM pads {} tokens to {padded}, which TP {tp} doesn't divide",
+                    cm.model.vocab
+                ));
+            }
+        }
+
         // Split.
         let (plan_replicas, devices_per_replica) = if ep {
             match engine {

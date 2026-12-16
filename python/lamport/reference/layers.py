@@ -163,6 +163,52 @@ def prefill_pairs(layer: Layer, n: float, c0: float) -> float:
     return a * c0 + a * a / 2.0 + (n - a) * w
 
 
+# (what, count, replicable, without_ep): a dimension TP must split into whole units. Replicable
+# (KV heads) also admits a TP that is a multiple of the count; without_ep (a routed expert's
+# intermediate) applies only when experts are not expert-parallel.
+TpUnit = tuple[str, int, bool, bool]
+
+
+def tp_admits(u: TpUnit, tp: int, expert_parallel: bool) -> bool:
+    """Whether a TP group of ``tp`` splits ``u`` into whole units."""
+    _, n, replicable, without_ep = u
+    if n == 0 or tp <= 1 or (expert_parallel and without_ep):
+        return True
+    return n % tp == 0 or (replicable and tp % n == 0)
+
+
+def tp_units(
+    c: dict[str, Any], mt: str, i: int, *, moe: bool, mtp: bool, linear: bool
+) -> list[TpUnit]:
+    """Layer ``i``'s whole-unit dimensions: attention heads by variant, then the feed-forward
+    intermediates (what vLLM's layer constructors ``divide()`` by TP)."""
+    a = layer_config(c, mt, i) if not mtp else c
+    out: list[TpUnit] = []
+    if linear:
+        out += [
+            ("linear-attention key heads", a["linear_num_key_heads"], False, False),
+            ("linear-attention value heads", a["linear_num_value_heads"], False, False),
+        ]
+    elif mt.startswith("deepseek"):
+        out.append(("query heads", a["num_attention_heads"], False, False))
+    else:
+        nh = a["num_attention_heads"]
+        out += [
+            ("query heads", nh, False, False),
+            ("KV heads", a.get("num_key_value_heads") or nh, True, False),
+        ]
+    _, m = _ffn(c, mt, moe)
+    if m is None:
+        i_mlp = c["intermediate_size_mlp"] if mt == "llama4" else c["intermediate_size"]
+        out.append(("MLP intermediate", i_mlp, False, False))
+    else:
+        out += [
+            ("expert intermediate", m.intermediate, False, True),
+            ("shared-expert intermediate", m.shared_params // (3 * c["hidden_size"]), False, False),
+        ]
+    return out  # fmt: skip
+
+
 @dataclass(frozen=True)
 class ModelLayers:
     """A model as a list of layers plus embedding and LM head."""
@@ -174,6 +220,8 @@ class ModelLayers:
     layers: tuple[Layer, ...]  # decoder layers, in order
     mtp_layers: tuple[Layer, ...]
     vision: tuple[int, int, float] | None = None  # (matmul, other elements, FLOPs per image)
+    # Whole-unit TP dimensions over every layer group, sorted and unique (``tp_units``).
+    tp_units: tuple[TpUnit, ...] = ()
 
 
 def _attention(
@@ -417,6 +465,13 @@ def from_config(name: str, c: dict[str, Any]) -> ModelLayers:
     )  # fmt: skip
     mtp_moe = mt != "qwen3_5_text"
     mtp = tuple(_layer(c, mt, n + j, mtp_moe, True) for j in range(mtp_layers(c, mt)))
+    units = {
+        u
+        for i in range(n)
+        for u in tp_units(c, mt, i, moe=_is_moe(c, mt, i), mtp=False, linear=is_linear(c, mt, i))
+    }
+    units |= {u for j in range(mtp_layers(c, mt))
+              for u in tp_units(c, mt, n + j, moe=mtp_moe, mtp=True, linear=False)}  # fmt: skip
     return ModelLayers(
         name=name,
         hidden=c["hidden_size"],
@@ -425,6 +480,7 @@ def from_config(name: str, c: dict[str, Any]) -> ModelLayers:
         layers=layers,
         mtp_layers=mtp,
         vision=v,
+        tp_units=tuple(sorted(u for u in units if u[1] > 0)),
     )
 
 

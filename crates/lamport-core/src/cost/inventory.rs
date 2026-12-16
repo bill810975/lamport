@@ -45,6 +45,77 @@ pub struct MoeShape {
     pub intermediate: u32,
 }
 
+/// A dimension that tensor parallelism must split into whole units (heads or channels), with
+/// what an engine refuses otherwise (vLLM `divide()` in its layer constructors).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TpUnit {
+    /// What is split, for messages ("query heads").
+    pub what: &'static str,
+    /// Units in the model.
+    pub count: u32,
+    /// Copied once `tp` exceeds `count` (KV heads), so `tp` may also be a multiple of it.
+    pub replicable: bool,
+    /// Split only when routed experts are not expert-parallel (an expert's intermediate).
+    pub without_ep: bool,
+}
+
+impl TpUnit {
+    /// Whether a TP group of `tp` splits this dimension into whole units.
+    #[must_use]
+    pub fn admits(&self, tp: u32, expert_parallel: bool) -> bool {
+        if self.count == 0 || tp <= 1 || (expert_parallel && self.without_ep) {
+            return true;
+        }
+        self.count.is_multiple_of(tp) || (self.replicable && tp.is_multiple_of(self.count))
+    }
+}
+
+/// The whole-unit dimensions of one layer group: attention heads by variant, then the
+/// feed-forward intermediate sizes.
+fn tp_units(a: &Attention, f: &Ffn, out: &mut Vec<TpUnit>) {
+    let mut add = |what, count, replicable, without_ep| {
+        out.push(TpUnit {
+            what,
+            count,
+            replicable,
+            without_ep,
+        });
+    };
+    match *a {
+        Attention::Gqa {
+            heads, kv_heads, ..
+        } => {
+            add("query heads", heads, false, false);
+            add("KV heads", kv_heads, true, false);
+        }
+        Attention::Mla { heads, .. } => add("query heads", heads, false, false),
+        Attention::GatedDeltaNet {
+            key_heads,
+            value_heads,
+            ..
+        } => {
+            add("linear-attention key heads", key_heads, false, false);
+            add("linear-attention value heads", value_heads, false, false);
+        }
+    }
+    match *f {
+        Ffn::Dense { intermediate, .. } => add("MLP intermediate", intermediate, false, false),
+        Ffn::Moe {
+            expert_intermediate,
+            shared_intermediate,
+            ..
+        } => {
+            add("expert intermediate", expert_intermediate, false, true);
+            add(
+                "shared-expert intermediate",
+                shared_intermediate,
+                false,
+                false,
+            );
+        }
+    }
+}
+
 /// One layer as the cost model sees it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Layer {
@@ -361,6 +432,9 @@ pub struct Inventory {
     pub holds_embedding: bool,
     /// Holds the LM head (and MTP layers): false for a pipeline stage before the last.
     pub holds_head: bool,
+    /// Whole-unit dimensions over every layer group (decoder and MTP), sorted, without
+    /// duplicates: a split is legal only if its TP admits all of them (`search::candidates`).
+    pub tp_units: Vec<TpUnit>,
 }
 
 fn attention_tensors(a: &Attention, h: u64, out: &mut Vec<Tensor>) -> (u64, u32, u64, u64) {
@@ -622,6 +696,13 @@ impl Inventory {
         let mut layers = Vec::new();
         let mut mtp_layers = Vec::new();
         let mlp_lora = !spec.groups.iter().any(|g| matches!(g.ffn, Ffn::Moe { .. }));
+        let mut units = Vec::new();
+        for g in &spec.groups {
+            tp_units(&g.attention, &g.ffn, &mut units);
+        }
+        units.retain(|u| u.count > 0);
+        units.sort_unstable();
+        units.dedup();
         for g in &spec.groups {
             for index in g.start..g.end {
                 let mut tensors = Vec::new();
@@ -687,6 +768,7 @@ impl Inventory {
             lora_targets: lora_target_names(spec, mlp_lora),
             holds_embedding: true,
             holds_head: true,
+            tp_units: units,
         }
     }
 }
