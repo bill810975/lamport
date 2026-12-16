@@ -134,6 +134,64 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+/// Splits `engine` refuses at its verified version for reasons beyond whole-unit sharding
+/// ([`crate::cost::Inventory::tp_units`], checked for every engine by the search), one message
+/// per broken rule; empty when the engine accepts the split. The search drops these splits
+/// when planning for `engine` ([`crate::cost::search::SplitSpace::engines`]).
+///
+/// - vLLM pads the vocabulary to a multiple of 64 and then requires TP to divide it
+///   (`vocab_parallel_embedding.py`, `pad_vocab_size` and `divide`); SGLang pads to 64·TP.
+/// - vLLM's gpt-oss asserts `intermediate_size % world_size == 0` (`models/gpt_oss.py`), where
+///   the torch world is `tp·pp`, times `dp` when DP ranks share one engine (`parallel_state.py`,
+///   `world_size_across_dp`): with expert parallelism here, since without it the `dp` ranks are
+///   independent engine replicas.
+/// - SGLang's fused MoE requires the expert slots to divide over the EP group
+///   (`layers/moe/fused_moe_triton/layer.py`); vLLM places uneven experts.
+#[must_use]
+pub fn refusals(model: &crate::cost::Inventory, plan: &Plan, engine: Engine) -> Vec<String> {
+    let (tp, dp, pp) = (plan.tp.max(1), plan.dp.max(1), plan.pp.max(1));
+    let mut out = Vec::new();
+    match engine {
+        Engine::Vllm => {
+            let padded = model.vocab.div_ceil(64) * 64;
+            if !padded.is_multiple_of(u64::from(tp)) {
+                out.push(format!(
+                    "vocabulary: vLLM pads {} tokens to {padded}, which TP {tp} doesn't divide",
+                    model.vocab
+                ));
+            }
+            if model.model_type == "gpt_oss" {
+                let world = tp * pp * if plan.expert_parallel { dp } else { 1 };
+                let inter = model
+                    .tp_units
+                    .iter()
+                    .find(|u| u.what == "expert intermediate")
+                    .map_or(0, |u| u.count);
+                if inter > 0 && !inter.is_multiple_of(world) {
+                    out.push(format!(
+                        "gpt-oss: vLLM requires the expert intermediate ({inter}) to divide by \
+                         its world size tp·pp{} = {world}",
+                        if plan.expert_parallel { "·dp" } else { "" }
+                    ));
+                }
+            }
+        }
+        Engine::Sglang => {
+            let experts = model.layers.iter().find_map(|l| l.moe.map(|m| m.experts));
+            if let Some(e) = experts.filter(|_| plan.expert_parallel) {
+                let ep = tp * dp;
+                let slots = e + plan.redundant_experts;
+                if !slots.is_multiple_of(ep) {
+                    out.push(format!(
+                        "experts: SGLang requires {slots} expert slots to divide over EP {ep}"
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Launch settings for one engine (`engine-launch-v1`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EngineLaunch {
@@ -255,17 +313,10 @@ impl EngineLaunch {
             );
         }
 
-        // vLLM pads the vocabulary to a multiple of 64, then refuses a TP that doesn't divide it
-        // (`vocab_parallel_embedding.py`, `pad_vocab_size` and `divide`); SGLang pads to 64·TP.
-        if engine == Engine::Vllm {
-            let padded = cm.model.vocab.div_ceil(64) * 64;
-            if !padded.is_multiple_of(u64::from(tp.max(1))) {
-                realisable = false;
-                unrealised.push(format!(
-                    "vocabulary: vLLM pads {} tokens to {padded}, which TP {tp} doesn't divide",
-                    cm.model.vocab
-                ));
-            }
+        let refused = refusals(cm.model, plan, engine);
+        if !refused.is_empty() {
+            realisable = false;
+            unrealised.extend(refused);
         }
 
         // Split.

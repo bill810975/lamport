@@ -435,6 +435,8 @@ pub struct Inventory {
     /// Whole-unit dimensions over every layer group (decoder and MTP), sorted, without
     /// duplicates: a split is legal only if its TP admits all of them (`search::candidates`).
     pub tp_units: Vec<TpUnit>,
+    /// The config's `model_type` (engines apply a few rules per architecture, e.g. gpt-oss).
+    pub model_type: String,
 }
 
 fn attention_tensors(a: &Attention, h: u64, out: &mut Vec<Tensor>) -> (u64, u32, u64, u64) {
@@ -769,6 +771,7 @@ impl Inventory {
             holds_embedding: true,
             holds_head: true,
             tp_units: units,
+            model_type: spec.source.model_type.clone(),
         }
     }
 }

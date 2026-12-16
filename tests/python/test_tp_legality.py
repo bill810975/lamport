@@ -64,3 +64,17 @@ def test_plan_no_longer_picks_tp3(tmp_path: Path) -> None:
     assert json.loads(out.read_text(encoding="utf-8"))["split"]["tp"] != 3
     launch = json.loads(out.with_suffix(".vllm.json").read_text(encoding="utf-8"))
     assert launch["realisable"]
+
+
+def test_gpt_oss_on_seven_devices_is_realisable(tmp_path: Path) -> None:
+    """gpt-oss-120b on 7 devices used to plan one EP engine with DP 7, which vLLM refuses
+    (2880 % 7); planning for vLLM now picks a split vLLM accepts."""
+    out = tmp_path / "plan.json"
+    rc = main([
+        "plan", "--model", str(ROOT / "models" / "gpt-oss-120b"),
+        "--machine", str(ROOT / "machines" / "h100x8-nvlink.yaml"), "--devices", "7",
+        "--concurrency", "64", "--context", "4096", "--engine", "vllm", "-o", str(out),
+    ])  # fmt: skip
+    assert rc == 0
+    launch = json.loads(out.with_suffix(".vllm.json").read_text(encoding="utf-8"))
+    assert launch["realisable"], launch["unrealised"]

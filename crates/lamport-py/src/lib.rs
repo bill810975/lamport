@@ -434,10 +434,15 @@ impl PyCostModel {
         let space_desc = format!(
             "tp x dp x pp over {devices} devices, EP allowed for MoE, G in {groups:?}, mode {mode}, {stages_desc}"
         );
+        let engine_list = engines
+            .iter()
+            .map(|e| lamport_core::engine::Engine::parse(e).map_err(|e| bad(&e)))
+            .collect::<PyResult<Vec<_>>>()?;
         let space = SplitSpace {
             groups,
             redundant_per_rank,
             stages,
+            engines: engine_list,
             ..SplitSpace::new(devices)
         };
         let cm = CostModel::new(&self.inv, &self.machine, self.calib.clone());
