@@ -289,6 +289,7 @@ The same evaluator answers four questions:
    - It is seeded from the reviews' independent re-implementation, then corrected by the oracle.
    - Rust and Python are both tested against it.
    - A parity test checks Rust's `tp_units` against Python's. The Python shared intermediate is `shared_params // (3·hidden)`, which floors silently if a bias term is ever added.
+   - Implemented in #182: `tools/legality_oracle.py` writes `tests/fixtures/legality/vllm-0.34.0.json` from each model's config, without using Lamport's inventory; `crates/lamport-core/tests/legality_table.rs` and `tests/python/test_legality_table.py` test against it. Splits refused only by `known_open` rules (FP8 blocks, vision towers) are exactly the ones §1 lists as open.
 2. **Structural anchors** (default CI, offline). `engines/<engine>/<version>.lock.json` records, per rule:
    - the file's sha256;
    - the qualname;

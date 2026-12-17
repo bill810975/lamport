@@ -537,6 +537,18 @@ impl PyCostModel {
         .map(Some)
     }
 
+    /// The model's whole-unit TP dimensions (`Inventory::tp_units`), as JSON
+    /// `[[what, count, replicable, without_ep], ...]`, for parity with the Python reference.
+    fn tp_units(&self) -> String {
+        let units: Vec<_> = self
+            .inv
+            .tp_units
+            .iter()
+            .map(|u| (u.what, u.count, u.replicable, u.without_ep))
+            .collect();
+        serde_json::to_string(&units).unwrap_or_default()
+    }
+
     /// The same cost model on one half of every layer, for attention-FFN disaggregation:
     /// `"attention"` (attention, norms, KV, embedding and LM head) or `"ffn"` (dense MLP,
     /// experts and router). Every method then plans and costs that half alone.
