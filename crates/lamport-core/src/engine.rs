@@ -29,7 +29,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::cost::{CostError, CostModel, Plan};
-use crate::machine::NumFormat;
+use crate::machine::{Machine, NumFormat};
 use crate::plan::{PlanIr, Provenance, Realisation};
 
 /// Engine versions whose source the mapping was checked against.
@@ -134,6 +134,83 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+/// One engine instance's parallel arguments, as written to its argv (`engine-profiles.md` §3).
+/// Legality is evaluated on this, not on Lamport's split, so the two can't disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineConfig {
+    /// The engine.
+    pub engine: Engine,
+    /// `--tensor-parallel-size` (vLLM) / `--tp-size` (SGLang).
+    pub tp: u32,
+    /// DP ranks inside this instance (vLLM `--data-parallel-size`); 1 for independent replicas.
+    pub dp: u32,
+    /// Pipeline stages.
+    pub pp: u32,
+    /// Expert parallelism enabled.
+    pub ep: bool,
+    /// SGLang `--attn-dp-size` (attention DP inside the TP group); 1 otherwise.
+    pub attn_dp: u32,
+    /// Nodes the instance spans.
+    pub nnodes: u32,
+}
+
+impl EngineConfig {
+    /// Devices one instance occupies. SGLang's attention DP sits inside its TP group.
+    #[must_use]
+    pub fn devices(&self) -> u32 {
+        match self.engine {
+            Engine::Vllm => self.tp * self.dp * self.pp,
+            Engine::Sglang => self.tp * self.pp,
+        }
+    }
+}
+
+/// The engine instances that run `plan`: how many identical replicas, and each one's
+/// [`EngineConfig`]. Without expert parallelism the plan's `dp` ranks are independent replicas,
+/// each launched with DP 1; with it, one instance holds them: vLLM `tp, dp`, SGLang `tp·dp` with
+/// attention DP `dp` (EP over `tp·dp` either way). `nnodes` counts the machine's `node` or
+/// `server` topology units the instance spans, and is 1 when the file has no such level or no
+/// machine is given.
+#[must_use]
+pub fn launch_config(
+    plan: &Plan,
+    engine: Engine,
+    machine: Option<&Machine>,
+) -> (u32, EngineConfig) {
+    let (tp, dp, pp) = (plan.tp.max(1), plan.dp.max(1), plan.pp.max(1));
+    let one = |tp, dp, ep, attn_dp| EngineConfig {
+        engine,
+        tp,
+        dp,
+        pp,
+        ep,
+        attn_dp,
+        nnodes: 1,
+    };
+    let (replicas, mut c) = match (plan.expert_parallel, engine) {
+        (false, _) => (dp, one(tp, 1, false, 1)),
+        (true, Engine::Vllm) => (1, one(tp, dp, true, 1)),
+        (true, Engine::Sglang) => (1, one(tp * dp, 1, true, dp)),
+    };
+    if let Some(m) = machine {
+        c.nnodes = c.devices().div_ceil(devices_per_node(m));
+    }
+    (replicas, c)
+}
+
+/// Devices per host: the product of topology units up to the first `node` or `server` level;
+/// the whole machine when it has none.
+fn devices_per_node(m: &Machine) -> u32 {
+    let mut n = 1u32;
+    for level in &m.topology {
+        n = n.saturating_mul(level.devices.max(1));
+        if matches!(level.level.as_str(), "node" | "server") {
+            return n;
+        }
+    }
+    n
+}
+
 /// Splits `engine` refuses at its verified version for reasons beyond whole-unit sharding
 /// ([`crate::cost::Inventory::tp_units`], checked for every engine by the search), one message
 /// per broken rule; empty when the engine accepts the split. The search drops these splits
@@ -149,19 +226,20 @@ fn is_zero(n: &u32) -> bool {
 ///   (`layers/moe/fused_moe_triton/layer.py`); vLLM places uneven experts.
 #[must_use]
 pub fn refusals(model: &crate::cost::Inventory, plan: &Plan, engine: Engine) -> Vec<String> {
-    let (tp, dp, pp) = (plan.tp.max(1), plan.dp.max(1), plan.pp.max(1));
+    let (_, c) = launch_config(plan, engine, None);
     let mut out = Vec::new();
     match engine {
         Engine::Vllm => {
             let padded = model.vocab.div_ceil(64) * 64;
-            if !padded.is_multiple_of(u64::from(tp)) {
+            if !padded.is_multiple_of(u64::from(c.tp)) {
                 out.push(format!(
-                    "vocabulary: vLLM pads {} tokens to {padded}, which TP {tp} doesn't divide",
-                    model.vocab
+                    "vocabulary: vLLM pads {} tokens to {padded}, which TP {} doesn't divide",
+                    model.vocab, c.tp
                 ));
             }
             if model.model_type == "gpt_oss" {
-                let world = tp * pp * if plan.expert_parallel { dp } else { 1 };
+                // The torch world of one instance: tp·pp·dp, with dp = 1 for replicas.
+                let world = c.tp * c.pp * c.dp;
                 let inter = model
                     .tp_units
                     .iter()
@@ -171,19 +249,19 @@ pub fn refusals(model: &crate::cost::Inventory, plan: &Plan, engine: Engine) -> 
                     out.push(format!(
                         "gpt-oss: vLLM requires the expert intermediate ({inter}) to divide by \
                          its world size tp·pp{} = {world}",
-                        if plan.expert_parallel { "·dp" } else { "" }
+                        if c.dp > 1 { "·dp" } else { "" }
                     ));
                 }
             }
         }
         Engine::Sglang => {
             let experts = model.layers.iter().find_map(|l| l.moe.map(|m| m.experts));
-            if let Some(e) = experts.filter(|_| plan.expert_parallel) {
-                let ep = tp * dp;
+            if let Some(e) = experts.filter(|_| c.ep) {
                 let slots = e + plan.redundant_experts;
-                if !slots.is_multiple_of(ep) {
+                if !slots.is_multiple_of(c.tp) {
                     out.push(format!(
-                        "experts: SGLang requires {slots} expert slots to divide over EP {ep}"
+                        "experts: SGLang requires {slots} expert slots to divide over EP {}",
+                        c.tp
                     ));
                 }
             }
@@ -299,7 +377,6 @@ impl EngineLaunch {
         opts: &LaunchOptions,
     ) -> Result<Self, CostError> {
         let (tp, dp, pp) = (plan.tp, plan.dp, plan.pp);
-        let ep = plan.expert_parallel;
         let mut args = Vec::new();
         let mut env = BTreeMap::new();
         let mut approximations = Vec::new();
@@ -319,39 +396,36 @@ impl EngineLaunch {
             unrealised.extend(refused);
         }
 
-        // Split.
-        let (plan_replicas, devices_per_replica) = if ep {
-            match engine {
-                Engine::Vllm => {
-                    arg(&mut args, "--tensor-parallel-size", &tp);
-                    if dp > 1 {
-                        arg(&mut args, "--data-parallel-size", &dp);
-                    }
+        // Split: one instance's argv from `launch_config`, the same mapping legality uses.
+        let (plan_replicas, cfg) = launch_config(plan, engine, Some(cm.mv.m));
+        let devices_per_replica = cfg.devices();
+        match engine {
+            Engine::Vllm => {
+                arg(&mut args, "--tensor-parallel-size", &cfg.tp);
+                if cfg.dp > 1 {
+                    arg(&mut args, "--data-parallel-size", &cfg.dp);
+                }
+                if cfg.ep {
                     args.push("--enable-expert-parallel".to_owned());
                 }
-                Engine::Sglang => {
-                    arg(&mut args, "--tp-size", &(tp * dp));
-                    if dp > 1 {
-                        arg(&mut args, "--attn-dp-size", &dp);
-                    }
-                    if dp > 1 && cm.model.layers.iter().any(|l| l.moe.is_none()) {
+            }
+            Engine::Sglang => {
+                arg(&mut args, "--tp-size", &cfg.tp);
+                if cfg.attn_dp > 1 {
+                    arg(&mut args, "--attn-dp-size", &cfg.attn_dp);
+                    if cm.model.layers.iter().any(|l| l.moe.is_none()) {
                         approximations.push(format!(
                             "dense (non-MoE) layers: SGLang shards them over the TP group of {} \
                              devices; the plan costs them as {dp} replicas of TP {tp}",
-                            tp * dp
+                            cfg.tp
                         ));
                     }
-                    arg(&mut args, "--ep-size", &(tp * dp));
+                }
+                if cfg.ep {
+                    arg(&mut args, "--ep-size", &cfg.tp);
                 }
             }
-            (1, tp * dp * pp)
-        } else {
-            match engine {
-                Engine::Vllm => arg(&mut args, "--tensor-parallel-size", &tp),
-                Engine::Sglang => arg(&mut args, "--tp-size", &tp),
-            }
-            (dp, tp * pp)
-        };
+        }
         let replicas = plan_replicas * opts.instances.max(1);
         if pp > 1 {
             match engine {
@@ -373,8 +447,8 @@ impl EngineLaunch {
 
         // Batch caps: the planned concurrency, per engine scheduler.
         let total = ir.provenance.workload.concurrency.max(1);
-        let per_rank = total.div_ceil(if ep && engine == Engine::Vllm {
-            dp
+        let per_rank = total.div_ceil(if engine == Engine::Vllm && cfg.ep {
+            cfg.dp
         } else {
             plan_replicas
         });
@@ -389,7 +463,7 @@ impl EngineLaunch {
                 }
                 Engine::Sglang => {
                     // SGLang divides the chunk by the attention-DP size (server_args hook).
-                    let attn_dp = if ep { dp } else { 1 };
+                    let attn_dp = cfg.attn_dp;
                     arg(&mut args, "--chunked-prefill-size", &(chunk * attn_dp));
                 }
             }
