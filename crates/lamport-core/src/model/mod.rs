@@ -7,7 +7,9 @@
 //! Every count here is exact integer arithmetic; the tests check totals against the checkpoint
 //! sizes published in each model's `model.safetensors.index.json`.
 
+pub mod facts;
 pub mod hf;
+pub mod sharding;
 
 use std::collections::BTreeMap;
 
