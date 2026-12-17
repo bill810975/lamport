@@ -13,6 +13,7 @@ pub mod machine;
 pub mod model;
 pub mod plan;
 pub mod prices;
+pub mod profile;
 pub mod provenance;
 pub mod units;
 pub mod workload;
