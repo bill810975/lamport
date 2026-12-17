@@ -363,13 +363,16 @@ impl Profile {
         })
     }
 
-    /// The embedded vLLM 0.34.0 profile.
+    /// The embedded vLLM 0.34.0 profile, parsed once per process.
     ///
     /// # Panics
     /// Never: a build test loads every embedded profile.
     #[must_use]
-    pub fn vllm_0_34_0() -> Self {
-        Self::parse(VLLM_0_34_0).expect("embedded profile loads")
+    pub fn vllm_0_34_0() -> Arc<Self> {
+        static PROFILE: std::sync::OnceLock<Arc<Profile>> = std::sync::OnceLock::new();
+        PROFILE
+            .get_or_init(|| Arc::new(Self::parse(VLLM_0_34_0).expect("embedded profile loads")))
+            .clone()
     }
 
     /// Profile id, `engine@version`.
@@ -496,7 +499,7 @@ impl EngineTarget {
     #[must_use]
     pub fn new(engine: Engine, spec: &ModelSpec, facts: CheckpointFacts) -> Self {
         let profile = match engine {
-            Engine::Vllm => Some(Arc::new(Profile::vllm_0_34_0())),
+            Engine::Vllm => Some(Profile::vllm_0_34_0()),
             Engine::Sglang => None,
         };
         Self {

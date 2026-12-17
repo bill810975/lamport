@@ -552,6 +552,18 @@ impl PyCostModel {
         .map(Some)
     }
 
+    /// Why `engine` (`"vllm"` or `"sglang"`) refuses the split in `plan_json`, as a JSON list of
+    /// messages (rule id, module, source); `[]` when the engine accepts it. vLLM is judged by its
+    /// embedded profile, SGLang by its hand-coded rules (`profile::EngineTarget`).
+    fn engine_refusals(&self, engine: &str, plan_json: &str) -> PyResult<String> {
+        let bad = |e: &dyn std::fmt::Display| PyValueError::new_err(e.to_string());
+        let engine = lamport_core::engine::Engine::parse(engine).map_err(|e| bad(&e))?;
+        let plan: Plan = serde_json::from_str(plan_json).map_err(|e| bad(&e))?;
+        let target =
+            lamport_core::profile::EngineTarget::new(engine, &self.spec, self.facts.clone());
+        serde_json::to_string(&target.refusals(&self.inv, &plan)).map_err(|e| bad(&e))
+    }
+
     /// The model's whole-unit TP dimensions (`Inventory::tp_units`), as JSON
     /// `[[what, count, replicable, without_ep], ...]`, for parity with the Python reference.
     fn tp_units(&self) -> String {
