@@ -12,13 +12,15 @@
 pub mod expr;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::cost::Plan;
+use crate::cost::{Inventory, Plan};
 use crate::engine::{Engine, EngineConfig, launch_config};
+use crate::model::ModelSpec;
 use crate::model::facts::{CheckpointFacts, Quant};
-use crate::model::sharding::{Descriptor, Primitive, Role};
+use crate::model::sharding::{Descriptor, Primitive, Role, descriptors};
 use expr::{Expr, Ty, Value};
 
 /// Largest profile file accepted.
@@ -461,5 +463,86 @@ impl Profile {
             }
         }
         out
+    }
+}
+
+/// One engine a plan must launch on, with what the search needs to judge a split for it: the
+/// engine's newest embedded profile and the model's sharding descriptors and checkpoint facts.
+/// An engine without a profile yet (SGLang, until rollout step R4) falls back to the hand-coded
+/// [`crate::engine::refusals`].
+#[derive(Clone, Debug)]
+pub struct EngineTarget {
+    /// The engine.
+    pub engine: Engine,
+    profile: Option<Arc<Profile>>,
+    descriptors: Arc<Vec<Descriptor>>,
+    facts: Arc<CheckpointFacts>,
+}
+
+impl PartialEq for EngineTarget {
+    fn eq(&self, o: &Self) -> bool {
+        self.engine == o.engine
+            && self.profile_id() == o.profile_id()
+            && self.descriptors == o.descriptors
+            && self.facts == o.facts
+    }
+}
+
+impl Eq for EngineTarget {}
+
+impl EngineTarget {
+    /// `engine` for the model `spec` with checkpoint `facts`, on the engine's newest embedded
+    /// profile (vLLM 0.34.0; none yet for SGLang).
+    #[must_use]
+    pub fn new(engine: Engine, spec: &ModelSpec, facts: CheckpointFacts) -> Self {
+        let profile = match engine {
+            Engine::Vllm => Some(Arc::new(Profile::vllm_0_34_0())),
+            Engine::Sglang => None,
+        };
+        Self {
+            engine,
+            profile,
+            descriptors: Arc::new(descriptors(spec, &facts)),
+            facts: Arc::new(facts),
+        }
+    }
+
+    /// The profile's id (`vllm@0.34.0`), if the engine has one.
+    #[must_use]
+    pub fn profile_id(&self) -> Option<String> {
+        self.profile.as_ref().map(|p| p.id())
+    }
+
+    /// Why the engine refuses `plan`, one message per broken rule (first module it fails on,
+    /// and the rule's source); empty when the engine accepts it. `model` serves the hand-coded
+    /// fallback of an engine without a profile.
+    #[must_use]
+    pub fn refusals(&self, model: &Inventory, plan: &Plan) -> Vec<String> {
+        let Some(p) = &self.profile else {
+            return crate::engine::refusals(model, plan, self.engine);
+        };
+        let mut seen = BTreeSet::new();
+        p.refusals(&self.descriptors, &self.facts, plan)
+            .into_iter()
+            .filter(|r| seen.insert(r.rule.clone()))
+            .map(|r| {
+                format!(
+                    "{} refuses ({}) on {}: {}",
+                    p.id(),
+                    r.rule,
+                    r.module,
+                    r.source
+                )
+            })
+            .collect()
+    }
+
+    /// Whether the engine runs `plan`.
+    #[must_use]
+    pub fn accepts(&self, model: &Inventory, plan: &Plan) -> bool {
+        match &self.profile {
+            Some(p) => p.refusals(&self.descriptors, &self.facts, plan).is_empty(),
+            None => crate::engine::refusals(model, plan, self.engine).is_empty(),
+        }
     }
 }

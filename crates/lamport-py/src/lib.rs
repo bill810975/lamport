@@ -150,6 +150,9 @@ fn calibrate_fit(measurements_path: &str) -> PyResult<String> {
 #[pyclass(name = "CostModel", module = "lamport._core", frozen)]
 struct PyCostModel {
     inv: Inventory,
+    /// The model spec and checkpoint facts, for engine targets (legality).
+    spec: ModelSpec,
+    facts: lamport_core::model::facts::CheckpointFacts,
     machine: Machine,
     calib: Calib,
     machine_sha256: String,
@@ -193,6 +196,9 @@ impl PyCostModel {
         Ok(Self {
             calibration: "uncalibrated".into(),
             inv: Inventory::from_spec(&spec),
+            facts: lamport_core::model::facts::CheckpointFacts::from_hf_config_path(config_path)
+                .map_err(|e| bad(&e))?,
+            spec: spec.clone(),
             machine,
             calib,
             machine_sha256: hex_sha256(machine_json.as_bytes()),
@@ -245,6 +251,9 @@ impl PyCostModel {
         Ok(Self {
             calibration,
             inv: Inventory::from_spec(&spec),
+            facts: lamport_core::model::facts::CheckpointFacts::from_hf_config_path(config_path)
+                .map_err(|e| bad(&e))?,
+            spec: spec.clone(),
             machine,
             calib,
             machine_sha256: loaded.sha256,
@@ -434,15 +443,22 @@ impl PyCostModel {
         let space_desc = format!(
             "tp x dp x pp over {devices} devices, EP allowed for MoE, G in {groups:?}, mode {mode}, {stages_desc}"
         );
-        let engine_list = engines
+        let targets = engines
             .iter()
-            .map(|e| lamport_core::engine::Engine::parse(e).map_err(|e| bad(&e)))
+            .map(|e| {
+                let engine = lamport_core::engine::Engine::parse(e).map_err(|e| bad(&e))?;
+                Ok(lamport_core::profile::EngineTarget::new(
+                    engine,
+                    &self.spec,
+                    self.facts.clone(),
+                ))
+            })
             .collect::<PyResult<Vec<_>>>()?;
         let space = SplitSpace {
             groups,
             redundant_per_rank,
             stages,
-            engines: engine_list,
+            targets: targets.clone(),
             ..SplitSpace::new(devices)
         };
         let cm = CostModel::new(&self.inv, &self.machine, self.calib.clone());
@@ -523,9 +539,8 @@ impl PyCostModel {
         };
         opts.max_model_len = opts.max_model_len.or(max_model_len);
         let mut launch = serde_json::Map::new();
-        for e in engines {
-            let engine = lamport_core::engine::Engine::parse(&e).map_err(|e| bad(&e))?;
-            let l = lamport_core::engine::EngineLaunch::build(&cm, &best.plan, &ir, engine, &opts)
+        for (e, target) in engines.into_iter().zip(&targets) {
+            let l = lamport_core::engine::EngineLaunch::build(&cm, &best.plan, &ir, target, &opts)
                 .map_err(|e| bad(&e))?;
             launch.insert(e, serde_json::to_value(l).map_err(|e| bad(&e))?);
         }
@@ -564,6 +579,8 @@ impl PyCostModel {
         };
         Ok(Self {
             inv: self.inv.part(p),
+            spec: self.spec.clone(),
+            facts: self.facts.clone(),
             machine: self.machine.clone(),
             calib: self.calib.clone(),
             machine_sha256: self.machine_sha256.clone(),

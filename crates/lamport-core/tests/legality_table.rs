@@ -1,7 +1,7 @@
 //! The vLLM legality regression table (`tests/fixtures/legality/vllm-0.34.0.json`, written by
 //! `tools/legality_oracle.py` from vLLM's source rules, independently of Lamport). Planning for
-//! vLLM must admit exactly the splits the table calls legal, plus those refused only by rules
-//! still open after R0 (`known_open`, closed by the engine profiles' step R2).
+//! vLLM (its profile, `engines/vllm/0.34.0.yaml`) must admit exactly the splits the table calls
+//! legal. Rules marked `known_open` would be tolerated; since R2b there are none.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,8 @@ use lamport_core::cost::search::{SplitSpace, candidates};
 use lamport_core::cost::{Inventory, Plan};
 use lamport_core::engine::Engine;
 use lamport_core::model::ModelSpec;
+use lamport_core::model::facts::CheckpointFacts;
+use lamport_core::profile::EngineTarget;
 use serde_json::Value;
 
 fn root() -> PathBuf {
@@ -67,10 +69,16 @@ fn vllm_planning_matches_the_legality_table() {
             }
         }
         let path = root().join("models").join(model).join("config.json");
-        let inv = Inventory::from_spec(&ModelSpec::from_hf_config_path(path).unwrap());
+        let spec = ModelSpec::from_hf_config_path(&path).unwrap();
+        let inv = Inventory::from_spec(&spec);
+        let target = EngineTarget::new(
+            Engine::Vllm,
+            &spec,
+            CheckpointFacts::from_hf_config_path(&path).unwrap(),
+        );
         for n in 1..=max {
             let space = SplitSpace {
-                engines: vec![Engine::Vllm],
+                targets: vec![target.clone()],
                 ..SplitSpace::new(n)
             };
             let got: BTreeSet<String> = candidates(&inv, &Plan::default(), &space, 64)

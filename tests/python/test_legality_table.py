@@ -81,13 +81,6 @@ def test_oracle_reproduces_the_table() -> None:
     assert r.returncode == 0, r.stdout + r.stderr
 
 
-def test_known_open_is_what_r2_must_close() -> None:
-    """The splits Lamport still admits and vLLM refuses: FP8 blocks (DeepSeek, Kimi at TP 32 and
-    64) and SigLIP heads (Gemma-3-27B at TP 32). R2 empties this."""
-    open_ = {
-        m: sum(len(k) for r, k in g.items() if all(CLASS[x] == "known_open" for x in r.split("+")))
-        for m, g in TABLE["models"].items()
-    }
-    assert {m: c for m, c in open_.items() if c} == {
-        "deepseek-v3": 8, "deepseek-v3.2": 8, "kimi-k2": 8, "gemma-3-27b": 3,
-    }  # fmt: skip
+def test_no_known_open_left() -> None:
+    """Since R2b the vLLM profile drives the search, so no refusal is left open."""
+    assert not [r for r, c in CLASS.items() if c == "known_open"]

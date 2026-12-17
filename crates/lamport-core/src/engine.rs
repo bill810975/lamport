@@ -211,59 +211,26 @@ fn devices_per_node(m: &Machine) -> u32 {
     n
 }
 
-/// Splits `engine` refuses at its verified version for reasons beyond whole-unit sharding
-/// ([`crate::cost::Inventory::tp_units`], checked for every engine by the search), one message
-/// per broken rule; empty when the engine accepts the split. The search drops these splits
-/// when planning for `engine` ([`crate::cost::search::SplitSpace::engines`]).
+/// Hand-coded refusals for an engine without a profile yet (SGLang, until the engine profiles'
+/// step R4), beyond whole-unit sharding ([`crate::cost::Inventory::tp_units`], checked for
+/// every engine by the search); one message per broken rule, empty when the engine accepts the
+/// split. vLLM's rules are in its profile (`engines/vllm/`, [`crate::profile`]).
 ///
-/// - vLLM pads the vocabulary to a multiple of 64 and then requires TP to divide it
-///   (`vocab_parallel_embedding.py`, `pad_vocab_size` and `divide`); SGLang pads to 64·TP.
-/// - vLLM's gpt-oss asserts `intermediate_size % world_size == 0` (`models/gpt_oss.py`), where
-///   the torch world is `tp·pp`, times `dp` when DP ranks share one engine (`parallel_state.py`,
-///   `world_size_across_dp`): with expert parallelism here, since without it the `dp` ranks are
-///   independent engine replicas.
 /// - SGLang's fused MoE requires the expert slots to divide over the EP group
 ///   (`layers/moe/fused_moe_triton/layer.py`); vLLM places uneven experts.
 #[must_use]
 pub fn refusals(model: &crate::cost::Inventory, plan: &Plan, engine: Engine) -> Vec<String> {
     let (_, c) = launch_config(plan, engine, None);
     let mut out = Vec::new();
-    match engine {
-        Engine::Vllm => {
-            let padded = model.vocab.div_ceil(64) * 64;
-            if !padded.is_multiple_of(u64::from(c.tp)) {
+    if engine == Engine::Sglang {
+        let experts = model.layers.iter().find_map(|l| l.moe.map(|m| m.experts));
+        if let Some(e) = experts.filter(|_| c.ep) {
+            let slots = e + plan.redundant_experts;
+            if !slots.is_multiple_of(c.tp) {
                 out.push(format!(
-                    "vocabulary: vLLM pads {} tokens to {padded}, which TP {} doesn't divide",
-                    model.vocab, c.tp
+                    "experts: SGLang requires {slots} expert slots to divide over EP {}",
+                    c.tp
                 ));
-            }
-            if model.model_type == "gpt_oss" {
-                // The torch world of one instance: tp·pp·dp, with dp = 1 for replicas.
-                let world = c.tp * c.pp * c.dp;
-                let inter = model
-                    .tp_units
-                    .iter()
-                    .find(|u| u.what == "expert intermediate")
-                    .map_or(0, |u| u.count);
-                if inter > 0 && !inter.is_multiple_of(world) {
-                    out.push(format!(
-                        "gpt-oss: vLLM requires the expert intermediate ({inter}) to divide by \
-                         its world size tp·pp{} = {world}",
-                        if c.dp > 1 { "·dp" } else { "" }
-                    ));
-                }
-            }
-        }
-        Engine::Sglang => {
-            let experts = model.layers.iter().find_map(|l| l.moe.map(|m| m.experts));
-            if let Some(e) = experts.filter(|_| c.ep) {
-                let slots = e + plan.redundant_experts;
-                if !slots.is_multiple_of(c.tp) {
-                    out.push(format!(
-                        "experts: SGLang requires {slots} expert slots to divide over EP {}",
-                        c.tp
-                    ));
-                }
             }
         }
     }
@@ -364,7 +331,7 @@ fn arg(args: &mut Vec<String>, flag: &str, value: &dyn std::fmt::Display) {
 }
 
 impl EngineLaunch {
-    /// Build the launch settings for `engine` from a plan and its IR. O(layers × tensors).
+    /// Build the launch settings for `target`'s engine from a plan and its IR. O(layers × tensors).
     ///
     /// # Errors
     /// If the plan is invalid for the cost model's model or machine.
@@ -373,9 +340,10 @@ impl EngineLaunch {
         cm: &CostModel<'_>,
         plan: &Plan,
         ir: &PlanIr,
-        engine: Engine,
+        target: &crate::profile::EngineTarget,
         opts: &LaunchOptions,
     ) -> Result<Self, CostError> {
+        let engine = target.engine;
         let (tp, dp, pp) = (plan.tp, plan.dp, plan.pp);
         let mut args = Vec::new();
         let mut env = BTreeMap::new();
@@ -390,7 +358,7 @@ impl EngineLaunch {
             );
         }
 
-        let refused = refusals(cm.model, plan, engine);
+        let refused = target.refusals(cm.model, plan);
         if !refused.is_empty() {
             realisable = false;
             unrealised.extend(refused);

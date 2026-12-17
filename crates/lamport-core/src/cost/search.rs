@@ -32,8 +32,9 @@ pub struct SplitSpace {
     /// How layers are divided among pipeline stages ([`Stages`]).
     pub stages: Stages,
     /// Engines the plan must launch on: splits any of them refuses are skipped
-    /// ([`crate::engine::refusals`]). Empty = no engine rules beyond whole-unit sharding.
-    pub engines: Vec<crate::engine::Engine>,
+    /// ([`crate::profile::EngineTarget`]: the engine's profile, else its hand-coded rules).
+    /// Empty = no engine rules beyond whole-unit sharding.
+    pub targets: Vec<crate::profile::EngineTarget>,
 }
 
 impl SplitSpace {
@@ -47,7 +48,7 @@ impl SplitSpace {
             groups: vec![1],
             redundant_per_rank: vec![0],
             stages: Stages::Even,
-            engines: Vec::new(),
+            targets: Vec::new(),
         }
     }
 }
@@ -180,11 +181,7 @@ pub fn candidates(model: &Inventory, base: &Plan, space: &SplitSpace, batch: usi
                             expert_tiers: None,
                             ..base.clone()
                         };
-                        if space
-                            .engines
-                            .iter()
-                            .all(|&e| crate::engine::refusals(model, &plan, e).is_empty())
-                        {
+                        if space.targets.iter().all(|t| t.accepts(model, &plan)) {
                             out.push(plan);
                         }
                     }

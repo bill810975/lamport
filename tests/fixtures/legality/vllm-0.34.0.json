@@ -51,15 +51,15 @@
    "source": "models/qwen3_moe.py, qwen3_next.py: tp_size > num_experts refused"
   },
   "vision_heads": {
-   "class": "known_open",
+   "class": "engine",
    "source": "siglip.py, qwen2_5_vl.py, mllama4.py: divide(num_heads, tp) in the vision tower"
   },
   "vision_mlp": {
-   "class": "known_open",
+   "class": "engine",
    "source": "vision MLP via linear.py ColumnParallelLinear: divide(intermediate_size, tp)"
   },
   "fp8_block": {
-   "class": "known_open",
+   "class": "engine",
    "source": "layers/quantization/utils/fp8_utils.py: per-TP shard % block size"
   }
  },

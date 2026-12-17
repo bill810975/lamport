@@ -19,8 +19,8 @@ Each rule has a class:
 - ``unit``: a dimension the TP group must split into whole units. These rules are engine-neutral,
   and both the Rust search and the Python reference must apply them.
 - ``engine``: specific to vLLM. Only the Rust search with ``engines = [vllm]`` applies them.
-- ``known_open``: vLLM refuses, but Lamport doesn't check yet. These are left to rollout step R2,
-  and the tests expect Lamport to admit exactly these splits.
+- ``known_open``: vLLM refuses, but Lamport doesn't check yet; the tests tolerate Lamport
+  admitting these. None since rollout step R2b (the vLLM profile drives the search).
 
 The table lists, per model, the refused splits ``"tp,dp,pp,ep"`` grouped by the rule ids that
 refuse them (``"q_heads+vocab"``); every other split in the domain is legal.
@@ -87,15 +87,15 @@ RULES: dict[str, tuple[str, str]] = {
         "models/qwen3_moe.py, qwen3_next.py: tp_size > num_experts refused",
     ),
     "vision_heads": (
-        "known_open",
+        "engine",
         "siglip.py, qwen2_5_vl.py, mllama4.py: divide(num_heads, tp) in the vision tower",
     ),
     "vision_mlp": (
-        "known_open",
+        "engine",
         "vision MLP via linear.py ColumnParallelLinear: divide(intermediate_size, tp)",
     ),
     "fp8_block": (
-        "known_open",
+        "engine",
         "layers/quantization/utils/fp8_utils.py: per-TP shard % block size",
     ),
 }
