@@ -12,6 +12,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from lamport import _core
@@ -39,8 +40,11 @@ def _domain(n_layers: int, moe: bool, n: int) -> set[str]:
     return out
 
 
-def _config(model: str) -> dict:
-    return json.loads((ROOT / "models" / model / "config.json").read_text(encoding="utf-8"))
+def _config(model: str) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(
+        (ROOT / "models" / model / "config.json").read_text(encoding="utf-8")
+    )
+    return data
 
 
 @pytest.mark.parametrize("model", sorted(TABLE["models"]))
