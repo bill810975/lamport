@@ -9,6 +9,7 @@
 //! legal for the engine when every rule holds on every descriptor it applies to. A rule that
 //! fails, or can't be evaluated, refuses the split and names its source.
 
+pub mod explain;
 pub mod expr;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -167,6 +168,8 @@ pub struct Profile {
     pub applies_to: String,
     /// Engine commit.
     pub commit: String,
+    /// SHA-256 of the profile text.
+    pub sha256: String,
     groups: Vec<(String, Expr)>,
     rules: Vec<Rule>,
     excluded: BTreeSet<Role>,
@@ -289,6 +292,46 @@ fn compile(
     })
 }
 
+/// Descriptor values to use in place of the descriptor's own, for counterfactuals.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Override {
+    pub(crate) part: Option<u64>,
+    pub(crate) in_dim: Option<u64>,
+    pub(crate) heads_q: Option<u64>,
+    pub(crate) heads_kv: Option<u64>,
+}
+
+/// Evaluate one rule on one descriptor: `Ok(true)` when it holds.
+pub(crate) fn check_rule(
+    rule: &Rule,
+    d: &Descriptor,
+    group: u64,
+    cfg: &EngineConfig,
+    ov: &Override,
+) -> Result<bool, String> {
+    let (qn, qk) = match d.quant {
+        Quant::Fp8Block { n, k } => (u64::from(n), u64::from(k)),
+        _ => (0, 0),
+    };
+    let env = |n: &str| {
+        config_value(cfg, n).or(Some(Value::Int(match n {
+            "group" => group,
+            "part" => ov.part.unwrap_or(d.parts[0]),
+            "in_dim" => ov.in_dim.unwrap_or(d.in_dim),
+            "heads.q" => ov.heads_q.unwrap_or(u64::from(d.heads.q)),
+            "heads.kv" => ov.heads_kv.unwrap_or(u64::from(d.heads.kv)),
+            "experts" => u64::from(d.experts),
+            "quant.n" => qn,
+            "quant.k" => qk,
+            _ => return None,
+        })))
+    };
+    match expr::eval(&rule.check, &env)? {
+        Value::Bool(b) => Ok(b),
+        Value::Int(_) => Err("check is not a boolean".to_owned()),
+    }
+}
+
 impl Profile {
     /// Load and validate a profile.
     ///
@@ -356,6 +399,10 @@ impl Profile {
             version: f.version,
             applies_to: f.applies_to,
             commit: f.commit,
+            sha256: {
+                use sha2::{Digest, Sha256};
+                hex::encode(Sha256::digest(text.as_bytes()))
+            },
             groups,
             rules,
             excluded,
@@ -394,38 +441,13 @@ impl Profile {
         facts: &CheckpointFacts,
         plan: &Plan,
     ) -> Vec<Refusal> {
-        let (_, cfg) = launch_config(plan, self.engine, None);
-        let config = |n: &str| config_value(&cfg, n);
-        let mut sizes = BTreeMap::new();
-        let mut out = Vec::new();
-        for (name, e) in &self.groups {
-            match expr::eval(e, &config) {
-                Ok(Value::Int(n)) => {
-                    sizes.insert(name.as_str(), n);
-                }
-                Ok(Value::Bool(_)) | Err(_) => out.push(Refusal {
-                    rule: format!("groups.{name}"),
-                    module: String::new(),
-                    detail: "group size could not be evaluated".to_owned(),
-                    source: String::new(),
-                }),
-            }
-        }
-        let (skip, extra) = self
-            .archs
-            .get(&facts.architecture)
-            .map_or((None, &[][..]), |(s, e)| (Some(s), e.as_slice()));
-        let rules = self
-            .rules
-            .iter()
-            .filter(|r| skip.is_none_or(|s| !s.contains(&r.id)))
-            .chain(extra);
-        for rule in rules {
+        let (cfg, sizes, mut out) = self.group_sizes(plan);
+        for rule in self.active_rules(facts) {
             let Some(&group) = sizes.get(rule.group.as_str()) else {
                 continue;
             };
             for d in descriptors {
-                if self.excluded.contains(&d.role) || !rule.selector.matches(d) {
+                if !self.applies(rule, d) {
                     continue;
                 }
                 let parts: &[u64] = if rule.each_part {
@@ -434,26 +456,13 @@ impl Profile {
                     &d.parts[..1]
                 };
                 for &part in parts {
-                    let (qn, qk) = match d.quant {
-                        Quant::Fp8Block { n, k } => (u64::from(n), u64::from(k)),
-                        _ => (0, 0),
+                    let ov = Override {
+                        part: Some(part),
+                        ..Override::default()
                     };
-                    let env = |n: &str| {
-                        config(n).or(Some(Value::Int(match n {
-                            "group" => group,
-                            "part" => part,
-                            "in_dim" => d.in_dim,
-                            "heads.q" => u64::from(d.heads.q),
-                            "heads.kv" => u64::from(d.heads.kv),
-                            "experts" => u64::from(d.experts),
-                            "quant.n" => qn,
-                            "quant.k" => qk,
-                            _ => return None,
-                        })))
-                    };
-                    let detail = match expr::eval(&rule.check, &env) {
-                        Ok(Value::Bool(true)) => continue,
-                        Ok(_) => format!("{} fails", rule.id),
+                    let detail = match check_rule(rule, d, group, &cfg, &ov) {
+                        Ok(true) => continue,
+                        Ok(false) => format!("{} fails", rule.id),
                         Err(m) => format!("{} cannot be evaluated: {m}", rule.id),
                     };
                     out.push(Refusal {
@@ -466,6 +475,45 @@ impl Profile {
             }
         }
         out
+    }
+
+    /// One instance's config and the group sizes for `plan`; refusals for any group size that
+    /// can't be evaluated.
+    fn group_sizes(&self, plan: &Plan) -> (EngineConfig, BTreeMap<&str, u64>, Vec<Refusal>) {
+        let (_, cfg) = launch_config(plan, self.engine, None);
+        let mut sizes = BTreeMap::new();
+        let mut out = Vec::new();
+        for (name, e) in &self.groups {
+            match expr::eval(e, &|n: &str| config_value(&cfg, n)) {
+                Ok(Value::Int(n)) => {
+                    sizes.insert(name.as_str(), n);
+                }
+                Ok(Value::Bool(_)) | Err(_) => out.push(Refusal {
+                    rule: format!("groups.{name}"),
+                    module: String::new(),
+                    detail: "group size could not be evaluated".to_owned(),
+                    source: String::new(),
+                }),
+            }
+        }
+        (cfg, sizes, out)
+    }
+
+    /// The rules that apply to a checkpoint's architecture: the common ones it doesn't skip, then
+    /// its extras.
+    fn active_rules<'a>(&'a self, facts: &CheckpointFacts) -> impl Iterator<Item = &'a Rule> {
+        let (skip, extra) = self
+            .archs
+            .get(&facts.architecture)
+            .map_or((None, &[][..]), |(s, e)| (Some(s), e.as_slice()));
+        self.rules
+            .iter()
+            .filter(move |r| skip.is_none_or(|s| !s.contains(&r.id)))
+            .chain(extra)
+    }
+
+    fn applies(&self, rule: &Rule, d: &Descriptor) -> bool {
+        !self.excluded.contains(&d.role) && rule.selector.matches(d)
     }
 }
 
@@ -546,6 +594,33 @@ impl EngineTarget {
         match &self.profile {
             Some(p) => p.refusals(&self.descriptors, &self.facts, plan).is_empty(),
             None => crate::engine::refusals(model, plan, self.engine).is_empty(),
+        }
+    }
+}
+
+impl EngineTarget {
+    /// This engine's verdict on `plan`, for the plan IR's `targets` map.
+    #[must_use]
+    pub fn verdict(&self, model: &Inventory, plan: &Plan) -> crate::plan::TargetVerdict {
+        let rules: Vec<String> = match &self.profile {
+            Some(p) => {
+                let mut seen = BTreeSet::new();
+                p.refusals(&self.descriptors, &self.facts, plan)
+                    .into_iter()
+                    .filter_map(|r| seen.insert(r.rule.clone()).then_some(r.rule))
+                    .collect()
+            }
+            None => self
+                .refusals(model, plan)
+                .iter()
+                .map(|_| "hand_coded".to_owned())
+                .collect(),
+        };
+        crate::plan::TargetVerdict {
+            legal: rules.is_empty(),
+            rules,
+            profile_id: self.profile_id(),
+            profile_sha256: self.profile.as_ref().map(|p| p.sha256.clone()),
         }
     }
 }

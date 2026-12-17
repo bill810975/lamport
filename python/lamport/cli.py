@@ -1713,6 +1713,39 @@ def _add_vendor_parser(sub: Any) -> None:
     v.set_defaults(func=_vendor_init)
 
 
+def _add_schema_parser(sub: Any) -> None:
+    p = sub.add_parser("schema", help="print the machine file JSON Schema")
+    p.set_defaults(func=_schema)
+
+
+def _add_legal_parser(sub: Any) -> None:
+    p = sub.add_parser(
+        "legal",
+        help="which splits each engine accepts on N devices, and why not (engine profiles)",
+    )
+    p.add_argument("--model", required=True, help="HF config.json or its directory")
+    p.add_argument("--devices", type=int, required=True, help="device count")
+    p.add_argument("--engine", action="append", choices=["vllm", "sglang"],
+                   help="engine to check (repeatable; default vllm)")  # fmt: skip
+    p.add_argument("--explain", action="store_true",
+                   help="list each refused split's rules and sources, the nearest legal split, "
+                   "and model values at which the rule would hold")  # fmt: skip
+    p.add_argument("--json", action="store_true", help="print the legality-v1 document")
+    p.set_defaults(func=_legal)
+
+
+def _legal(args: argparse.Namespace) -> int:
+    from lamport import legal  # noqa: PLC0415
+
+    if args.devices < 1:
+        print("--devices must be at least 1", file=sys.stderr)
+        return 2
+    doc = legal.legality(str(planner._config_path(args.model)), args.engine or ["vllm"],
+                         args.devices)  # fmt: skip
+    print(json.dumps(doc, indent=1) if args.json else legal.render(doc, args.explain), end="")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point."""
     parser = argparse.ArgumentParser(prog="lamport", description=__doc__)
@@ -1774,8 +1807,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     _add_vendor_parser(sub)
     _add_report_parser(sub)
 
-    p = sub.add_parser("schema", help="print the machine file JSON Schema")
-    p.set_defaults(func=_schema)
+    _add_legal_parser(sub)
+
+    _add_schema_parser(sub)
 
     argv = list(sys.argv[1:] if argv is None else argv)
     extra: list[str] = []

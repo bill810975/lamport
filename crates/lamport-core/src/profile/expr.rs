@@ -427,3 +427,25 @@ pub fn eval(e: &Expr, env: &dyn Fn(&str) -> Option<Value>) -> Result<Value, Stri
         },
     })
 }
+
+/// The names `e` reads.
+pub fn names(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Int(_) | Expr::Bool(_) => {}
+        Expr::Name(n) => {
+            if !out.contains(n) {
+                out.push(n.clone());
+            }
+        }
+        Expr::Not(a) => names(a, out),
+        Expr::Bin(_, a, b) | Expr::Call(_, a, b) => {
+            names(a, out);
+            names(b, out);
+        }
+        Expr::If(c, a, b) => {
+            names(c, out);
+            names(a, out);
+            names(b, out);
+        }
+    }
+}

@@ -99,6 +99,39 @@ fn model_spec(config_path: &str) -> PyResult<(String, String)> {
     Ok((json(&spec)?, json(&spec.summary())?))
 }
 
+/// Split legality for `engines` on `devices` devices (`legality-v1`): per engine its profile id
+/// (or `null` for an engine without one) and every split with its verdict, the rules a refused
+/// split breaks, the nearest legal split and model counterfactuals (`profile::explain`).
+#[pyfunction]
+fn legality(config_path: &str, engines: Vec<String>, devices: u32) -> PyResult<String> {
+    let bad = |e: &dyn std::fmt::Display| PyValueError::new_err(e.to_string());
+    if devices == 0 {
+        return Err(PyValueError::new_err("devices must be at least 1"));
+    }
+    let spec = ModelSpec::from_hf_config_path(config_path).map_err(|e| bad(&e))?;
+    let facts = lamport_core::model::facts::CheckpointFacts::from_hf_config_path(config_path)
+        .map_err(|e| bad(&e))?;
+    let inv = Inventory::from_spec(&spec);
+    let mut out = serde_json::Map::new();
+    for e in engines {
+        let engine = lamport_core::engine::Engine::parse(&e).map_err(|e| bad(&e))?;
+        let target = lamport_core::profile::EngineTarget::new(engine, &spec, facts.clone());
+        out.insert(
+            e,
+            serde_json::json!({
+                "profile": target.profile_id(),
+                "splits": target.explain(&inv, devices),
+            }),
+        );
+    }
+    json(&serde_json::json!({
+        "schema": "legality-v1",
+        "model": spec.name,
+        "devices": devices,
+        "engines": out,
+    }))
+}
+
 /// One cost-model step. Arguments are JSON: the plan and state use the reference field names,
 /// `calib_json` may be `"{}"` for defaults. Returns the step result as JSON.
 #[pyfunction]
@@ -539,6 +572,10 @@ impl PyCostModel {
         };
         opts.max_model_len = opts.max_model_len.or(max_model_len);
         let mut launch = serde_json::Map::new();
+        for (e, target) in engines.iter().zip(&targets) {
+            ir.targets
+                .insert(e.clone(), target.verdict(&self.inv, &best.plan));
+        }
         for (e, target) in engines.into_iter().zip(&targets) {
             let l = lamport_core::engine::EngineLaunch::build(&cm, &best.plan, &ir, target, &opts)
                 .map_err(|e| bad(&e))?;
@@ -688,6 +725,7 @@ fn core_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(machine_schema, m)?)?;
     m.add_function(wrap_pyfunction!(parse_quantity, m)?)?;
     m.add_function(wrap_pyfunction!(model_spec, m)?)?;
+    m.add_function(wrap_pyfunction!(legality, m)?)?;
     m.add_function(wrap_pyfunction!(step, m)?)?;
     m.add_class::<PyCostModel>()?;
     m.add_function(wrap_pyfunction!(calibrate_kit, m)?)?;
