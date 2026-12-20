@@ -1,0 +1,202 @@
+name: fork-gate
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  critical-paths:
+    if: github.repository == 'bill810975/lamport'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Report critical paths
+        shell: bash
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git -c core.quotePath=false diff --no-renames --ignore-submodules=none --name-only -z origin/main...HEAD -- > "$RUNNER_TEMP/changed-files.txt"
+          git -c core.quotePath=false diff --no-renames --ignore-submodules=none --raw -z --no-abbrev origin/main...HEAD -- > "$RUNNER_TEMP/changed-raw.txt"
+          python3 - "$RUNNER_TEMP/changed-files.txt" "$RUNNER_TEMP/changed-raw.txt" <<'PY'
+          import os
+          import re
+          import sys
+
+          approve_globs = [
+              ".github/**",
+              "ci/**",
+              ".claude/skills/**",
+              ".agents/**",
+              ".codex/**",
+              "skills/**",
+              "config/**",
+              "**/AGENT.md",
+              "**/AGENTS.md",
+              "**/CLAUDE.md",
+          ]
+          report_globs = [
+              "crates/**",
+              "python/**",
+              "experiments/**",
+              "tests/**",
+              "data/**",
+              "models/**",
+              "calibrations/**",
+              "machines/**",
+              "silicon/**",
+              "workloads/**",
+          ]
+
+          def glob_regex(glob):
+              out = []
+              i = 0
+              while i < len(glob):
+                  if glob.startswith("**/", i):
+                      out.append("(?:.*/)?")
+                      i += 3
+                  elif glob.startswith("**", i):
+                      out.append(".*")
+                      i += 2
+                  elif glob[i] == "*":
+                      out.append("[^/]*")
+                      i += 1
+                  elif glob[i] == "?":
+                      out.append("[^/]")
+                      i += 1
+                  else:
+                      out.append(re.escape(glob[i]))
+                      i += 1
+              return re.compile(r"\A" + "".join(out) + r"\Z", re.DOTALL)
+
+          def glob_matches(glob, path):
+              if glob.endswith("/**"):
+                  base = glob[:-3]
+                  return (
+                      path == base
+                      or path.startswith(base + "/")
+                      or base.startswith(path + "/")
+                  )
+              return glob_regex(glob).match(path) is not None
+
+          with open(sys.argv[1], "rb") as f:
+              changed = [
+                  part.decode("utf-8", errors="replace")
+                  for part in f.read().split(b"\0")
+                  if part
+              ]
+
+          with open(sys.argv[2], "rb") as f:
+              raw_parts = f.read().split(b"\0")
+
+          while raw_parts and raw_parts[-1] == b"":
+              raw_parts.pop()
+          uninspectable = []
+          i = 0
+          while i < len(raw_parts):
+              meta = raw_parts[i].decode("utf-8", errors="replace")
+              fields = meta.split(" ")
+              old_mode = fields[0][1:]
+              new_mode = fields[1]
+              path_count = 2 if fields[-1].startswith(("R", "C")) else 1
+              paths = [
+                  raw_parts[i + j].decode("utf-8", errors="replace")
+                  for j in range(1, 1 + path_count)
+              ]
+              i += 1 + path_count
+              if old_mode == "160000" or new_mode == "160000" or ".gitmodules" in paths:
+                  for path in paths:
+                      if path not in uninspectable:
+                          uninspectable.append(path)
+
+          rows = []
+          for row_tier, globs in (("approve", approve_globs), ("report", report_globs)):
+              for glob in globs:
+                  hits = [path for path in changed if glob_matches(glob, path)]
+                  rows.append((row_tier, glob, hits))
+
+          approve_hits = [row for row in rows if row[0] == "approve" and row[2]]
+          report_hits = [row for row in rows if row[0] == "report" and row[2]]
+          if approve_hits or uninspectable:
+              tier = "approve"
+          elif report_hits:
+              tier = "report"
+          else:
+              tier = "none"
+
+          def cell(text):
+              return (
+                  text.replace("|", "\\|")
+                  .replace("\r", "\\r")
+                  .replace("\n", "\\n")
+              )
+
+          def code_span(text):
+              text = cell(text)
+              longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
+              fence = "`" * (longest + 1)
+              pad = " " if text.startswith(("`", " ")) or text.endswith(("`", " ")) else ""
+              return f"{fence}{pad}{text}{pad}{fence}"
+
+          max_files = 500
+          lines = [
+              "## Fork CI gate: critical paths",
+              "",
+              f"**Tier:** `{tier}`",
+              "",
+              "### Changed files",
+              "",
+              "| File |",
+              "| --- |",
+          ]
+          lines.extend(f"| {code_span(path)} |" for path in changed[:max_files])
+          if not changed:
+              lines.append("| _(none)_ |")
+          elif len(changed) > max_files:
+              lines.append(f"| ... and {len(changed) - max_files} more files |")
+          lines.extend([
+              "",
+              "### Glob matches",
+              "",
+              "| Glob | Tier | Touched | Files |",
+              "| --- | --- | --- | --- |",
+          ])
+          for row_tier, glob, hits in rows:
+              touched = "yes" if hits else "no"
+              files = "<br>".join(code_span(path) for path in hits[:max_files])
+              if len(hits) > max_files:
+                  files += f"<br>... and {len(hits) - max_files} more files"
+              lines.append(f"| `{glob}` | {row_tier} | {touched} | {files} |")
+          if uninspectable:
+              files = "<br>".join(code_span(path) for path in uninspectable[:max_files])
+              if len(uninspectable) > max_files:
+                  files += f"<br>... and {len(uninspectable) - max_files} more files"
+              lines.append(f"| submodule or .gitmodules change: contents not inspectable | approve | yes | {files} |")
+          globs = ", ".join(f"`{glob}`" for _, glob, _ in approve_hits)
+          uninspectable_note = "submodule or .gitmodules change: contents not inspectable"
+          if tier == "approve":
+              if approve_hits and uninspectable:
+                  footer = f"changes touch {globs}; {uninspectable_note}"
+              elif approve_hits:
+                  footer = f"changes touch {globs}"
+              else:
+                  footer = uninspectable_note
+              lines.extend(["", f"**Needs owner approval:** {footer}."])
+          summary = "\n".join(lines) + "\n"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(summary)
+          sys.stdout.write(summary)
+          if tier == "approve":
+              if approve_hits and uninspectable:
+                  warning = f"PR changes protected paths: {globs}; {uninspectable_note}"
+              elif approve_hits:
+                  warning = f"PR changes protected paths: {globs}"
+              else:
+                  warning = uninspectable_note
+              print(f"::warning::Needs owner approval: {warning}")
+          PY
