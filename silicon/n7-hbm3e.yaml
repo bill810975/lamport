@@ -63,15 +63,15 @@ packaging:
     source: {ref: "TSMC CoWoS-S 2.5D packaging estimate, USD 600-900 per H100-class package; midpoint USD 750. https://siliconanalysts.com/guide/semiconductor-costs and https://siliconanalysts.com/analysis/cowos-packaging-cost-chiplet-vs-monolithic-2026", confidence: estimate}
 power:
   static_w:
-    value: 54.16
+    value: 55.68
     source:
       confidence: estimate
       ref: >-
         Lower-bound proxy from Jouppi et al., TPUv4i, Table 1
         (https://www.cs.cmu.edu/~18742/papers/Jouppi2021.pdf#page=2): 55 W idle on a
-        die under 400 mm2 gives 0.1375 W/mm2, scaled to this design's 393.8822 mm2
-        die (9.14 fixed + 255.072 compute + 129.6702 HBM interface) =
-        54.1588 W, rounded up to 54.16 W.
+        die under 400 mm2 gives 0.1375 W/mm2, scaled to this design's 404.8942 mm2
+        die (9.14 fixed + 2.192 SRAM + 255.072 compute + 129.6702 HBM interface
+        + 8.82 links) = 55.6729525 W, rounded up to 55.68 W.
   pj_per_flop:
     format: bf16
     value: 0.204
