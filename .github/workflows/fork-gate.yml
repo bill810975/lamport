@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -21,7 +21,7 @@ jobs:
         shell: bash
         run: |
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          git diff --name-only origin/main...HEAD > "$RUNNER_TEMP/changed-files.txt"
+          git -c core.quotePath=false diff --name-only -z origin/main...HEAD > "$RUNNER_TEMP/changed-files.txt"
           python3 - "$RUNNER_TEMP/changed-files.txt" <<'PY'
           import os
           import re
@@ -71,10 +71,14 @@ jobs:
                   else:
                       out.append(re.escape(glob[i]))
                       i += 1
-              return re.compile("^" + "".join(out) + "$")
+              return re.compile(r"\A" + "".join(out) + r"\Z", re.DOTALL)
 
-          with open(sys.argv[1], encoding="utf-8") as f:
-              changed = [line.rstrip("\n") for line in f if line.strip()]
+          with open(sys.argv[1], "rb") as f:
+              changed = [
+                  part.decode("utf-8", errors="replace")
+                  for part in f.read().split(b"\0")
+                  if part
+              ]
 
           rows = []
           for row_tier, globs in (("approve", approve_globs), ("report", report_globs)):
@@ -93,7 +97,18 @@ jobs:
               tier = "none"
 
           def cell(text):
-              return text.replace("|", "\\|")
+              return (
+                  text.replace("|", "\\|")
+                  .replace("\r", "\\r")
+                  .replace("\n", "\\n")
+              )
+
+          def code_span(text):
+              text = cell(text)
+              longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
+              fence = "`" * (longest + 1)
+              pad = " " if text.startswith(("`", " ")) or text.endswith(("`", " ")) else ""
+              return f"{fence}{pad}{text}{pad}{fence}"
 
           lines = [
               "## Fork CI gate: critical paths",
@@ -105,7 +120,7 @@ jobs:
               "| File |",
               "| --- |",
           ]
-          lines.extend(f"| `{cell(path)}` |" for path in changed)
+          lines.extend(f"| {code_span(path)} |" for path in changed)
           if not changed:
               lines.append("| _(none)_ |")
           lines.extend([
@@ -117,7 +132,7 @@ jobs:
           ])
           for row_tier, glob, hits in rows:
               touched = "yes" if hits else "no"
-              files = "<br>".join(f"`{cell(path)}`" for path in hits)
+              files = "<br>".join(code_span(path) for path in hits)
               lines.append(f"| `{glob}` | {row_tier} | {touched} | {files} |")
           if tier == "approve":
               lines.extend([
