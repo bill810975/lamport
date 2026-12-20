@@ -21,7 +21,7 @@ jobs:
         shell: bash
         run: |
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          git -c core.quotePath=false diff --name-only -z origin/main...HEAD > "$RUNNER_TEMP/changed-files.txt"
+          git -c core.quotePath=false diff --no-renames --name-only -z origin/main...HEAD > "$RUNNER_TEMP/changed-files.txt"
           python3 - "$RUNNER_TEMP/changed-files.txt" <<'PY'
           import os
           import re
@@ -110,6 +110,7 @@ jobs:
               pad = " " if text.startswith(("`", " ")) or text.endswith(("`", " ")) else ""
               return f"{fence}{pad}{text}{pad}{fence}"
 
+          max_files = 500
           lines = [
               "## Fork CI gate: critical paths",
               "",
@@ -120,9 +121,11 @@ jobs:
               "| File |",
               "| --- |",
           ]
-          lines.extend(f"| {code_span(path)} |" for path in changed)
+          lines.extend(f"| {code_span(path)} |" for path in changed[:max_files])
           if not changed:
               lines.append("| _(none)_ |")
+          elif len(changed) > max_files:
+              lines.append(f"| ... and {len(changed) - max_files} more files |")
           lines.extend([
               "",
               "### Glob matches",
@@ -132,7 +135,9 @@ jobs:
           ])
           for row_tier, glob, hits in rows:
               touched = "yes" if hits else "no"
-              files = "<br>".join(code_span(path) for path in hits)
+              files = "<br>".join(code_span(path) for path in hits[:max_files])
+              if len(hits) > max_files:
+                  files += f"<br>... and {len(hits) - max_files} more files"
               lines.append(f"| `{glob}` | {row_tier} | {touched} | {files} |")
           if tier == "approve":
               lines.extend([
