@@ -67,8 +67,15 @@ def replay(p: public.Point, calibration: Path | None) -> dict[str, float]:
     cfg = ROOT / "models" / p.model / "config.json"
     cm = _core.CostModel(str(cfg), str(ROOT / "machines" / f"{p.machine}.yaml"), "{}",
                          None if calibration is None else str(calibration))  # fmt: skip
-    tier = public.space(machine.load(ROOT / "machines" / f"{p.machine}.yaml").data, ()).tier
-    inst = sim.Instance("colocated", public._plan(p, tier), p.concurrency, BUDGET)
+    base = machine.load(ROOT / "machines" / f"{p.machine}.yaml").data
+    tier = public.space(base, ()).tier
+    inst = sim.Instance(
+        "colocated",
+        public._plan(p, tier),
+        p.concurrency,
+        BUDGET,
+        expert_popularity=public.expert_popularity(ROOT, base, p),
+    )
     c = p.concurrency
     reqs = requests(p.isl, p.osl, 12 * c, seed=run_seed(p.id))
     # InferenceX awaits every warm-up before starting its timer. Keep the same
