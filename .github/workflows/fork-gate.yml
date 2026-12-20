@@ -21,8 +21,9 @@ jobs:
         shell: bash
         run: |
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          git -c core.quotePath=false diff --no-renames --name-only -z origin/main...HEAD > "$RUNNER_TEMP/changed-files.txt"
-          python3 - "$RUNNER_TEMP/changed-files.txt" <<'PY'
+          git -c core.quotePath=false diff --no-renames --ignore-submodules=none --name-only -z origin/main...HEAD -- > "$RUNNER_TEMP/changed-files.txt"
+          git -c core.quotePath=false diff --no-renames --ignore-submodules=none --raw -z --no-abbrev origin/main...HEAD -- > "$RUNNER_TEMP/changed-raw.txt"
+          python3 - "$RUNNER_TEMP/changed-files.txt" "$RUNNER_TEMP/changed-raw.txt" <<'PY'
           import os
           import re
           import sys
@@ -73,6 +74,16 @@ jobs:
                       i += 1
               return re.compile(r"\A" + "".join(out) + r"\Z", re.DOTALL)
 
+          def glob_matches(glob, path):
+              if glob.endswith("/**"):
+                  base = glob[:-3]
+                  return (
+                      path == base
+                      or path.startswith(base + "/")
+                      or base.startswith(path + "/")
+                  )
+              return glob_regex(glob).match(path) is not None
+
           with open(sys.argv[1], "rb") as f:
               changed = [
                   part.decode("utf-8", errors="replace")
@@ -80,16 +91,38 @@ jobs:
                   if part
               ]
 
+          with open(sys.argv[2], "rb") as f:
+              raw_parts = f.read().split(b"\0")
+
+          while raw_parts and raw_parts[-1] == b"":
+              raw_parts.pop()
+          uninspectable = []
+          i = 0
+          while i < len(raw_parts):
+              meta = raw_parts[i].decode("utf-8", errors="replace")
+              fields = meta.split(" ")
+              old_mode = fields[0][1:]
+              new_mode = fields[1]
+              path_count = 2 if fields[-1].startswith(("R", "C")) else 1
+              paths = [
+                  raw_parts[i + j].decode("utf-8", errors="replace")
+                  for j in range(1, 1 + path_count)
+              ]
+              i += 1 + path_count
+              if old_mode == "160000" or new_mode == "160000" or ".gitmodules" in paths:
+                  for path in paths:
+                      if path not in uninspectable:
+                          uninspectable.append(path)
+
           rows = []
           for row_tier, globs in (("approve", approve_globs), ("report", report_globs)):
               for glob in globs:
-                  rx = glob_regex(glob)
-                  hits = [path for path in changed if rx.match(path)]
+                  hits = [path for path in changed if glob_matches(glob, path)]
                   rows.append((row_tier, glob, hits))
 
           approve_hits = [row for row in rows if row[0] == "approve" and row[2]]
           report_hits = [row for row in rows if row[0] == "report" and row[2]]
-          if approve_hits:
+          if approve_hits or uninspectable:
               tier = "approve"
           elif report_hits:
               tier = "report"
@@ -139,15 +172,31 @@ jobs:
               if len(hits) > max_files:
                   files += f"<br>... and {len(hits) - max_files} more files"
               lines.append(f"| `{glob}` | {row_tier} | {touched} | {files} |")
+          if uninspectable:
+              files = "<br>".join(code_span(path) for path in uninspectable[:max_files])
+              if len(uninspectable) > max_files:
+                  files += f"<br>... and {len(uninspectable) - max_files} more files"
+              lines.append(f"| submodule or .gitmodules change: contents not inspectable | approve | yes | {files} |")
+          globs = ", ".join(f"`{glob}`" for _, glob, _ in approve_hits)
+          uninspectable_note = "submodule or .gitmodules change: contents not inspectable"
           if tier == "approve":
-              lines.extend([
-                  "",
-                  f"**Needs owner approval:** changes touch {', '.join(f'`{glob}`' for _, glob, _ in approve_hits)}.",
-              ])
+              if approve_hits and uninspectable:
+                  footer = f"changes touch {globs}; {uninspectable_note}"
+              elif approve_hits:
+                  footer = f"changes touch {globs}"
+              else:
+                  footer = uninspectable_note
+              lines.extend(["", f"**Needs owner approval:** {footer}."])
           summary = "\n".join(lines) + "\n"
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write(summary)
           sys.stdout.write(summary)
           if tier == "approve":
-              print(f"::warning::Needs owner approval: PR changes protected paths: {', '.join(f'`{glob}`' for _, glob, _ in approve_hits)}")
+              if approve_hits and uninspectable:
+                  warning = f"PR changes protected paths: {globs}; {uninspectable_note}"
+              elif approve_hits:
+                  warning = f"PR changes protected paths: {globs}"
+              else:
+                  warning = uninspectable_note
+              print(f"::warning::Needs owner approval: {warning}")
           PY
