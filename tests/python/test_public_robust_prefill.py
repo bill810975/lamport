@@ -112,7 +112,7 @@ def _gate(monkeypatch: pytest.MonkeyPatch, prefill: float, identified: bool = Tr
           tpot_loso: float = 0.02) -> dict[str, Any]:  # fmt: skip
     """Run ``_stage2`` with the TTFT fits stubbed: the fitted prefill beats the overhead-only
     baseline on both held-out tests, so only the identification and TPOT guards can refuse.
-    ``tpot_loso`` stands in for stage 1's held-out-run TPOT error reported by the guard."""
+    ``tpot_loso`` stands in for stage 1's held-out-run TPOT error, the TPOT guard's bound."""
     ev = _evaluate()
     base = _base()
     # Stage 1 fits its mean-TPOT points exactly (at the starting values), so in-sample error is 0.
@@ -165,16 +165,6 @@ def test_stage2_refuses_prefill_that_degrades_tpot(monkeypatch: pytest.MonkeyPat
     assert g["prefill_identified"]
     assert g["tpot_as_shipped_with_prefill"] > g["tpot_held_out_run"]
     assert not info["shipped"]
-
-
-def test_stage2_ignores_unrelated_held_out_tpot_improvement(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    info = _gate(monkeypatch, 0.7, tpot_loso=0.001)
-    g = info["tpot_guard"]
-    assert g["tpot_as_shipped_with_prefill"] > g["tpot_held_out_run"]
-    assert g["tpot_as_shipped_with_prefill"] <= g["tpot_in_sample"] + 0.02
-    assert info["shipped"]
 
 
 def test_stage2_refuses_unidentified_prefill(monkeypatch: pytest.MonkeyPatch) -> None:

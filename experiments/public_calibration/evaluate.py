@@ -56,8 +56,6 @@ SGLANG_SHIPPED = frozenset(
 # external check is NVIDIA NIM's A100 rows (engine not stated), never fitted.
 SGLANG_EXTERNAL = frozenset({"a100x8-nvlink"})
 ENGINE = "vllm"
-# Maximum allowed rise in stage 1's in-sample TPOT median |error| when prefill ships.
-TPOT_GUARD = 0.02
 
 
 def _predictor(name: str) -> tuple[dict[str, Any], public.Space, public.Predictor]:
@@ -157,11 +155,9 @@ def _stage2(
     The prefill efficiency ships only if it beats the overhead alone (default efficiency, the
     serving overhead fitted) on both held-out tests: a published TTFT always carries serving
     overhead, so that, not the bare uncalibrated model, is the baseline it must beat. It must
-    also be identified, and the file as shipped must keep its in-sample TPOT median |error|
-    (on ``tpot``, the points ``f1`` was fitted to) within ``TPOT_GUARD`` of stage 1's own
-    in-sample TPOT median |error|: mean TPOT mixes in prefill steps, so prefill efficiency
-    moves it, and comparing like-for-like in-sample errors keeps an unrelated held-out-run
-    TPOT change from moving the bound."""
+    also be identified, and the file as shipped must not push stage 1's in-sample TPOT median
+    |error| (on ``tpot``, the points ``f1`` was fitted to) past stage 1's own held-out-run TPOT
+    error (``tpot_loso``): mean TPOT mixes in prefill steps, so prefill efficiency moves it."""
     sp = public.space(base, public.PREFILL_PARAMS, _fixed(f1))
     pr = public.Predictor(ROOT, base, sp)
     ttft, dropped = _usable([p for p in pts if _prefill(p)], pr, sp)
@@ -175,7 +171,7 @@ def _stage2(
     tpot_stage1 = _med(list(f1.errors()))
     fpr = _shipped_predictor(base, f2)
     tpot_shipped = _med([fpr.predict(p, _x(f1)) / p.value - 1 for p in tpot])
-    ship = beats and identified and tpot_shipped <= tpot_stage1 + TPOT_GUARD
+    ship = beats and identified and tpot_shipped <= tpot_loso
     unc_sp = public.space(base, ())
     unc = public.Predictor(ROOT, base, unc_sp)
     ext_pts, _ = _usable([p for p in ext if p.machine == name and _prefill(p)], pr, sp)
