@@ -1,5 +1,5 @@
 schema: silicon-v1
-description: "Sourced 7 nm single-chip HBM3E accelerator cost model (0 assumed figures; BF16 compute basis)"
+description: "Sourced 7 nm per-device HBM3E accelerator cost model (0 assumed figures; BF16 compute basis)"
 currency: USD
 wafer:
   price:
@@ -46,32 +46,32 @@ area:
     hbm:
       mm2: 12.21
       per: 1TB/s
-      source: {ref: "Das Sharma et al., HBM4 bump map at 6.4 GT/s, areal bandwidth density 81.9 GB/s/mm2 = 12.21 mm2 per TB/s. https://arxiv.org/pdf/2510.06513#page=6", confidence: paper}
+      source: {ref: "Das Sharma et al., HBM4 bump map at 6.4 GT/s, areal bandwidth density 81.9 GB/s/mm2 = 12.21 mm2 per TB/s; an optimistic HBM4-derived lower bound for HBM3E PHY area (HBM3E's coarser microbump pitch gives lower areal bandwidth density). https://arxiv.org/pdf/2510.06513#page=6", confidence: paper}
   links:
     mm2: 45
     per: 1TB/s
-    source: {ref: "Zhang et al., JSSC 2023, 7 nm 112 Gb/s transceiver, 0.63 mm2 per 14 GB/s = 45 mm2 per TB/s; unused on this single-chip design. https://doi.org/10.1109/JSSC.2023.3313524", confidence: paper}
+    source: {ref: "Zhang et al., JSSC 2023, 7 nm 112 Gb/s transceiver, 0.63 mm2 per 14 GB/s = 45 mm2 per TB/s; this two-device design's 168 GB/s card and 28 GB/s node links total 0.196 TB/s. https://doi.org/10.1109/JSSC.2023.3313524", confidence: paper}
 memory:
   hbm:
     price: 8.33
     per: 1GB
-    source: {ref: "HBM3E 36 GB stack about USD 300 = USD 8.33/GB; the design uses nine 36 GB, 1.18 TB/s stacks = 324 GB and 10.62 TB/s. https://siliconanalysts.com/data/hbm-pricing", confidence: estimate}
+    source: {ref: "HBM3E 36 GB stack about USD 300 = USD 8.33/GB on the page's factory-gate specifications-table basis; the same page also publishes HBM3E contract prices of USD 11.10-13.90/GB and USD 13-18/GB on a different basis. This design uses five 36 GB, 1.18 TB/s stacks per device (two devices). https://siliconanalysts.com/data/hbm-pricing", confidence: estimate}
 packaging:
   per_device:
     price: 750
     range: [600, 900]
-    source: {ref: "TSMC CoWoS-S 2.5D packaging estimate, USD 600-900 per H100-class package; midpoint USD 750. https://siliconanalysts.com/guide/semiconductor-costs and https://siliconanalysts.com/analysis/cowos-packaging-cost-chiplet-vs-monolithic-2026", confidence: estimate}
+    source: {ref: "TSMC CoWoS-S 2.5D packaging, USD 600-900 per H100-class package (H100-class: one SoC + 5-6 HBM3 stacks; CoWoS-S table maximum 1 SoC + 6-8 HBM), midpoint USD 750; this design's package has one SoC + 5 HBM3E stacks. https://siliconanalysts.com/guide/semiconductor-costs and https://siliconanalysts.com/analysis/cowos-packaging-cost-chiplet-vs-monolithic-2026", confidence: estimate}
 power:
   static_w:
-    value: 55.68
+    value: 34.6
     source:
       confidence: estimate
       ref: >-
         Lower-bound proxy from Jouppi et al., TPUv4i, Table 1
         (https://www.cs.cmu.edu/~18742/papers/Jouppi2021.pdf#page=2): 55 W idle on a
-        die under 400 mm2 gives 0.1375 W/mm2, scaled to this design's 404.8942 mm2
-        die (9.14 fixed + 2.192 SRAM + 255.072 compute + 129.6702 HBM interface
-        + 8.82 links) = 55.6729525 W, rounded up to 55.68 W.
+        die under 400 mm2 gives 0.1375 W/mm2, scaled to this design's 251.611 mm2
+        per-device die (9.14 fixed + 2.192 SRAM + 159.42 compute + 72.039 HBM
+        interface + 8.82 links) = 34.5965125 W, rounded up to 34.60 W.
   pj_per_flop:
     format: bf16
     value: 0.204
@@ -80,9 +80,12 @@ power:
     hbm:
       value: 0.9
       source: {ref: "Das Sharma et al., HBM3 I/O 0.9 pJ/bit, including only I/O energy, not DRAM core energy. https://arxiv.org/pdf/2510.06513#page=6", confidence: paper}
+    sram:
+      value: 0.219
+      source: {ref: "Jouppi et al., Table 2, 7 nm, 1 MB SRAM, 14 pJ per 64 bits; 14/64 = 0.21875 rounded to 0.219 pJ/bit. https://www.cs.cmu.edu/~18742/papers/Jouppi2021.pdf#page=3", confidence: paper}
   link_pj_per_bit:
     value: 6.16
-    source: {ref: "Zhang et al., JSSC 2023, 690 mW per 112 Gb/s RX/TX at 7 nm = 6.16 pJ/bit; unused on this single-chip design. https://doi.org/10.1109/JSSC.2023.3313524", confidence: paper}
+    source: {ref: "Zhang et al., JSSC 2023, 690 mW per 112 Gb/s RX/TX at 7 nm = 6.16 pJ/bit; this two-device design uses 168 GB/s card and 28 GB/s node links. https://doi.org/10.1109/JSSC.2023.3313524", confidence: paper}
   cap_w:
     value: 1000
     source: {ref: "NVIDIA HGX B200 per-package TDP envelope. https://images.nvidia.com/aem-dam/Solutions/documents/HGX-B200-PCF-Summary.pdf#page=1", confidence: vendor_doc}

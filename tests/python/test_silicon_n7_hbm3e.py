@@ -59,12 +59,12 @@ def test_n7_hbm3e_loads_strictly_with_every_figure_sourced() -> None:
     assert book.currency == "USD"
     raw = yaml.safe_load(SOURCED.read_text(encoding="utf-8"))
     figures = _leaf_confidences(raw)
-    assert len(figures) == 18
+    assert len(figures) == 19
     assert "assumed" not in figures.values()
     mod = _score_mod()
     confs: list[str] = []
     mod._confidences(raw, confs)
-    assert len(confs) == 18
+    assert len(confs) == 19
     assert confs.count("assumed") == 0
     assert mod._count_ranges(raw) == 2
     assert mod._range_ends(raw) == []
@@ -79,8 +79,8 @@ def test_n7_hbm3e_is_monotone_and_checks_machines() -> None:
     book.check(machine.load(ROOT / "machines" / "h100x8-nvlink.yaml").data)
     c0 = book.per_device(m)
     for param, value in [
-        ("tier.hbm.capacity_bytes", 360e9),
-        ("tier.hbm.read_bytes_per_s", 12e12),
+        ("tier.hbm.capacity_bytes", 216e9),
+        ("tier.hbm.read_bytes_per_s", 7.08e12),
         ("peak.bf16", 900e12),
         ("tier.sram.capacity_bytes", 16e6),
     ]:
@@ -95,22 +95,23 @@ def test_n7_hbm3e_hbm3e_geometry_and_cost_consistency() -> None:
     assert bd["chiplets"] == 1.0
     assert book.excluded(m) is None
 
-    stacks = 9
+    stacks = 5
     tiers = {t["name"]: t for t in m["device"]["tiers"]}
     paths = {p["id"]: p for p in m["device"]["paths"]}
     assert tiers["hbm"]["capacity_bytes"] == stacks * 36e9
     assert paths["hbm"]["read_bytes_per_s"] == pytest.approx(stacks * 1.18e12)
     assert tiers["sram"]["capacity_bytes"] == 8e6
-    assert m["device"]["compute"]["peak_flops_per_s"]["bf16"] == 800e12
-    assert m["device_count"] == 1
+    assert m["device"]["compute"]["peak_flops_per_s"]["bf16"] == 500e12
+    assert m["device_count"] == 2
     levels = {level["level"]: level for level in m["topology"]}
-    assert levels["card"]["devices"] == 1 and levels["node"]["devices"] == 1
+    assert levels["card"]["devices"] == 2 and levels["node"]["devices"] == 1
     assert levels["card"]["bytes_per_s"] == 168e9
     assert levels["node"]["bytes_per_s"] == 28e9
 
-    area = 9.14 + 8e6 * 0.274 / 1e6 + 800e12 * 318.84 / 1e15 + stacks * 1.18 * 12.21 + 0.196 * 45
+    area = 9.14 + 8e6 * 0.274 / 1e6 + 500e12 * 318.84 / 1e15 + stacks * 1.18 * 12.21 + 0.196 * 45
     assert bd["area_mm2"] == pytest.approx(area)
     assert book.static_w == math.ceil(100 * area * 55 / 400) / 100
+    assert book.j_per_bit["sram"] == pytest.approx(0.219e-12)
     bd_power = bd["power_w"]
     assert bd_power < 1000.0
     assert bd["yield"] == pytest.approx((1 + 0.09 * area / 1000) ** -10)
@@ -125,15 +126,15 @@ def test_ch8_n7_hbm3e_sizing_scores_and_uses_zero_host_memory(
     rc = _score_mod().chip(SIZING, SOURCED)
     assert rc == 0
     out = capsys.readouterr().out
-    assert "cost 3,549 USD at TPOT 9.72 ms" in out
-    assert "0 of 18 silicon figures assumed" in out
+    assert "cost 4,603 USD at TPOT 9.36 ms" in out
+    assert "0 of 19 silicon figures assumed" in out
     assert "2 published as a range, taken at the midpoint" in out
     assert "| 8 cheapest chip |" in out
 
     doc = json.loads(SIZING.read_text(encoding="utf-8"))
     book = load_silicon(SOURCED)
     assert doc["prices_sha256"] == book.sha256
-    assert doc["grid_size"] == 16
+    assert doc["grid_size"] == 32
     assert 0 < doc["evaluated"] <= doc["grid_size"]
     result = doc["results"][0]
     assert result["tpot_target_s"] == pytest.approx(0.010)
