@@ -28,7 +28,6 @@ def load_module(name: str, path: Path) -> ModuleType:
 
 def write_ch3(root: Path, outdir: Path) -> None:
     serving = json.loads((root / "results" / "public_calibration" / "serving.json").read_text())
-    index = json.loads((root / "calibrations" / "public" / "index.json").read_text())
     groups: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
     for row in serving["rows"]:
         groups.setdefault((row["machine"], row["model"], int(row["concurrency"])), []).append(row)
@@ -48,9 +47,8 @@ def write_ch3(root: Path, outdir: Path) -> None:
             ]
         )
         for (machine, model, conc), rows in sorted(groups.items()):
-            t0 = (index.get(f"{machine}.vllm", {}).get("ttft") or {}).get("serving_overhead_s", 0.0)
             ttft = np.array(
-                [(r["calibrated"]["ttft"] + t0) / r["published"]["ttft"] - 1 for r in rows]
+                [r["calibrated_plus_overhead"]["ttft"] / r["published"]["ttft"] - 1 for r in rows]
             )
             tput = np.array(
                 [r["calibrated"]["tput_per_gpu"] / r["published"]["tput_per_gpu"] - 1 for r in rows]

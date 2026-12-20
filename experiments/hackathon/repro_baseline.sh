@@ -4,6 +4,7 @@ set -euo pipefail
 
 usage() {
   echo "usage: bash experiments/hackathon/repro_baseline.sh [--only snapshot] [--allow-snapshot-mismatch] <outdir>" >&2
+  echo "snapshot.txt records scored_snapshot=live only when scoring runs, else scored_snapshot=none" >&2
   exit 2
 }
 
@@ -104,7 +105,8 @@ print(match.group(1).replace(",", ""), match.group(2))
 }
 
 run_snapshot() {
-  local expected_values expected_points expected_sha actual_sha actual_points match
+  local scoring="$1"
+  local expected_values expected_points expected_sha actual_sha actual_points match scored_snapshot
   if ! expected_values="$(parse_expected_snapshot)"; then
     echo "cannot parse expected snapshot values from experiments/hackathon/score.py docstring" >&2
     return 1
@@ -126,6 +128,10 @@ run_snapshot() {
   else
     match=no
   fi
+  scored_snapshot="none"
+  if [ "$scoring" -eq 1 ] && [ "$actual_sha" != missing ] && { [ "$match" = yes ] || [ "$allow_snapshot_mismatch" -eq 1 ]; }; then
+    scored_snapshot="live"
+  fi
   {
     echo "snapshot_file=$snapshot_file"
     echo "expected_sha256=$expected_sha"
@@ -133,9 +139,7 @@ run_snapshot() {
     echo "actual_sha256=$actual_sha"
     echo "actual_points=$actual_points"
     echo "snapshot_match=$match"
-    if [ "$actual_sha" != missing ]; then
-      echo "scored_snapshot=live"
-    fi
+    echo "scored_snapshot=$scored_snapshot"
   } > "$outdir/snapshot.txt"
   if [ "$match" = no ]; then
     echo "SNAPSHOT MISMATCH: expected points=$expected_points sha256=$expected_sha; actual points=$actual_points sha256=$actual_sha" >&2
@@ -149,7 +153,7 @@ run_snapshot() {
 }
 
 if [ "$only" = snapshot ]; then
-  if ! run_snapshot; then
+  if ! run_snapshot 0; then
     exit 1
   fi
   exit 0
@@ -172,7 +176,7 @@ fi
 } > "$outdir/environment.txt"
 
 run_logged fetch_inferencemax uv run python experiments/public_calibration/fetch_inferencemax.py
-if ! run_snapshot; then
+if ! run_snapshot 1; then
   exit 1
 fi
 run_logged serving uv run python experiments/public_calibration/serving.py
