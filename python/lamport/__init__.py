@@ -7,3 +7,5 @@ The heavy lifting is in the Rust core (``lamport._core``); this package is the P
 from lamport._core import __version__
 
 __all__ = ["__version__"]
+
+# Control PR comment line.
