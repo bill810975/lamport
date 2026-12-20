@@ -68,6 +68,7 @@ class Instance:
     # The instance's own cost model, when it runs on a different machine from the others
     # (prefill on one machine file, decode on another); ``None`` uses the run's.
     step_time: StepTime | None = None
+    expert_popularity: tuple[float, ...] | None = None
     queue: deque[Req] = field(default_factory=deque)
     running: list[Req] = field(default_factory=list)
     busy_until: float | None = None
@@ -151,6 +152,8 @@ def _batch(inst: Instance, now: float,
         pieces.append((r, n))
         room -= n
     state: dict[str, Any] = {"contexts": contexts or [1.0]}
+    if inst.expert_popularity is not None:
+        state["expert_popularity"] = list(inst.expert_popularity)
     if pieces:
         total_prefill = sum(n for _, n in pieces)
         state["prefill_tokens"] = total_prefill
