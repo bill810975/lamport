@@ -115,6 +115,13 @@ def _has_native_expert_compute(base: Mapping[str, Any], p: Point) -> bool:
     return fmt in peaks or _UNSCALED_FORMATS.get(fmt, fmt) in peaks
 
 
+def expert_popularity(root: Path, base: Mapping[str, Any], p: Point) -> tuple[float, ...] | None:
+    """The model's expert popularity when the machine computes the expert format natively."""
+    if not _has_native_expert_compute(base, p):
+        return None
+    return default_expert_popularity(root, p.model)
+
+
 # Engine token budget per step for chunked prefill (vLLM's default max-num-batched-tokens for
 # online serving); a TTFT is the sum of the steps that prefill its prompt in chunks of it.
 PREFILL_CHUNK = 8192
@@ -366,11 +373,7 @@ class Predictor:
     def predict(self, p: Point, x: np.ndarray) -> float:
         cm = self._cm(p.model, x)
         plan = _plan(p, self.sp.tier)
-        pop = (
-            default_expert_popularity(self.root, p.model)
-            if _has_native_expert_compute(self.base, p)
-            else None
-        )
+        pop = expert_popularity(self.root, self.base, p)
 
         sampled = _samples_last_position(p)
 
