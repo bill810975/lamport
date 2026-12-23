@@ -1,0 +1,240 @@
+# Huawei Atlas 800T A3 SuperNode 8-card node: 8x Ascend 910 dual-die NPU modules (the
+# A3-generation dual-die part is publicly called Ascend 910C), 4x Kunpeng 920 CPUs, 7 on-board
+# LingQu UB switch chips, 8x 2.5-inch NVMe and 2x 2.5-inch SATA drive bays.
+#
+# Primary sources (all checked 2026-12-23):
+# - Huawei Atlas 800T A3 SuperNode Technical Whitepaper 07 (2026-05-12):
+#   https://e.huawei.com/cn/documents/products/computing/90b631ded60d42b09bedfc9b790f355b
+#   Table 7-1: 8 NPU modules; single module max 128 GB on-chip memory at max 2*1600 GB/s;
+#   node on-chip memory 1024 GB; single AI processor 752 TFLOPS FP16 / 198 TFLOPS FP32 dense
+#   (626/165 TFLOPS variant; 752 TFLOPS configuration used); any two NPU modules 784 GB/s
+#   bidirectional D2D; 4 Kunpeng 920 CPUs; 64 DDR5 DIMM slots, single DIMM max 64 GB, node max
+#   4096 GB, 32 DIMMs at 5200 MT/s, 1DPC 5200 / 2DPC 4800 MT/s (Table 6-7); 7 L1 switch chips
+#   1:1 non-blocking; 56 x 400 Gbps LingQu bus interfaces and 8 x 400 Gbps parameter-plane
+#   interfaces; max 8 x 2.5-inch NVMe + 2 x 2.5-inch SATA drives (Section 6.7.1.1);
+#   maximum node input power 16.2 kW but no idle or per-device split published (Section 7.3).
+# - Huawei Atlas 800T A3 product page:
+#   https://e.huawei.com/cn/products/computing/ascend/atlas-800t-a3
+#   (8 x Ascend 910; 8 x 128 GB on-chip memory at 3.2 TB/s; 6.0 PFLOPS FP16 and 12.0 POPS INT8
+#   per node; D2D 784 GB/s bidirectional; 8 x 400GE QSFP-DD RoCE and 56 x 400GE QSFP-DD bus
+#   interfaces; up to 5 PCIe 5.0 slots; max 2 SATA + 8 NVMe drives.)
+# - Huawei Atlas 900 A3 SuperPoD product page:
+#   https://e.huawei.com/cn/products/computing/ascend/atlas-900-a3-superpod
+#   (max 384 x Ascend 910; 128 GB per NPU at max 3.2 TB/s; D2D 784 GB/s bidirectional;
+#   200 ns single-hop latency on the LingQu fabric.)
+# - Zuo et al., "Serving Large Language Models on Huawei CloudMatrix384", arXiv:2506.12708v3
+#   (2025), Sections 3.3.1-3.3.3: the Ascend 910 is a dual-die package with two identical
+#   compute dies sharing eight on-package memory stacks; 4 Kunpeng CPUs + 8 NPUs + 7 UB switch
+#   chips per node; all 12 processors connect through the on-board UB switches in a single-tier
+#   UB plane; four CPU sockets form a full-mesh NUMA complex; every compute engine supports
+#   FP16/BF16 and INT8; one CPU hosts a Qingtian DPU for the VPC plane.
+# - MonoKV, arXiv:2612.31925v1 (2026), Section 5.1: an Ascend 910C SuperPOD node has 16 NPU
+#   dies at 64 GB HBM per die.
+# - RONDO, arXiv:2612.00673v1 (2026), Section 5.1: 8 Ascend 910C NPUs at 64 GiB HBM each,
+#   512 GiB aggregate.
+# - Huawei ES3000 V7 product page:
+#   https://e.huawei.com/cn/products/computing/kunpeng/components/nvmessd
+#   and ES3000 V7 series brochure 25H2:
+#   https://e.huawei.com/cn/documents/solutions/computing/396fa5acac9344098956958887cbf78e
+#   (ES3500P V7: capacity 1920/3840/7680 GB/15.36 TB, PCIe 5.0 x4, sequential read/write up to
+#   14800/11000 MB/s.)
+# - Huawei ES3521A V7 SATA SSD brochure 25H2:
+#   https://e.huawei.com/cn/documents/solutions/computing/3dd4ceb926d443b480bbf365255d4244
+#   (capacity 480/960/1920/3840 GB, SATA 3.0 6 Gb/s, sequential read/write up to 560/530 MB/s.)
+#
+# Notes:
+# - Capacity unit conflict: Huawei's 128 GB is per NPU module (a dual-die package); the 64 GiB
+#   per NPU / 512 GiB aggregate in RONDO counts the eight 64 GiB dies, i.e. per-die capacity.
+#   The vendor per-module figure is used consistently: two 64 GB / 1.6 TB/s die tiers per
+#   module, 128 GB per module and 1024 GB per 8-module node (MonoKV corroborates 16 dies/node
+#   at 64 GB HBM/die).
+# - The two 64 GB, 1.6 TB/s HBM subsystems (one per compute die, 2*1600 GB/s per module) are
+#   modeled as two equal parallel HBM tiers; a plan can place layers or KV across both.
+# - Host DRAM is reachable over the UB plane (CloudMatrix384 paper Section 3.3.2), so the host
+#   path uses the NPU's 784 GB/s bidirectional UB bandwidth (392 GB/s per direction) and is
+#   capped by the L1 UB switch and host-DRAM shared nodes. Host DRAM is staging/scratch only:
+#   no current Ascend serving engine decodes KV directly from host DRAM (decode_from_host:
+#   false).
+# - Host DDR5 bandwidth is derived from the whitepaper's maximum-capacity configuration:
+#   64 DIMMs x 64 GB (2 DIMMs per channel, 2DPC) at 4800 MT/s over 4 CPUs x 8 channels = 32
+#   channels: 32 * 8 B * 4800 MT/s = 1.2288 TB/s, with max node capacity 4096 GB. At 1DPC
+#   (32 DIMMs, 2048 GB) the whitepaper gives 5200 MT/s = 1.3312 TB/s; the max-capacity
+#   configuration and its 4800 MT/s rate are used together for capacity and bandwidth.
+# - Local storage: 8 NVMe bays give one ES3500P V7 drive per NPU module (15.36 TB max,
+#   sequential read/write up to 14.8/11 GB/s over PCIe 5.0 x4). The 2 SATA bays give
+#   2 x 3.84 TB / 8 = 0.96 TB per module, with ES3521A V7 560/530 MB/s per drive shared across
+#   8 modules = 140/132.5 MB/s per module; machine-v1 has no SATA tier kind, so the local SATA
+#   flash tier uses the local-flash nvme kind. Both storage tiers are scratch only.
+# - Parameter plane: each NPU module outputs 2 x 200G Ethernet = 50 GB/s per direction. Eight
+#   modules aggregate 3.2 Tb/s = 400 GB/s per direction through the mixed board's 4 CDR chips
+#   and 8 x 400GE QSFP-DD parameter-plane ports, 1:1 non-blocking.
+# - LingQu/UB: 8 modules form a non-blocking full mesh through 7 on-board L1 switch chips;
+#   any two NPU modules have 784 GB/s bidirectional = 392 GB/s per direction, with 200 ns
+#   single-hop latency. The 56 x 400 Gbps front-panel LingQu interfaces give 2.8 TB/s per
+#   direction node aggregate (350 GB/s per module).
+# - No power block: the whitepaper publishes only a 16.2 kW maximum node input power and no
+#   idle power or per-device split, which the project convention would mark assumed.
+# - Not calibrated on hardware: the uncalibrated decode/prefill/attention efficiencies are the
+#   default values, so the compute block is marked assumed. See experiments/ascend/check.py
+#   for the trust check against published Ascend 910/910C numbers.
+schema: machine-v1
+name: ascend910c-8
+description: "Huawei Atlas 800T A3 8x Ascend 910C (dual-die, 128 GB HBM/module) UB node"
+cost_kind: layerwise
+device_count: 8
+vendor_totals:
+  per: machine
+  tiers:
+    hbm0: {capacity_bytes: 512GB, read_bytes_per_s: 12.8TB/s}
+    hbm1: {capacity_bytes: 512GB, read_bytes_per_s: 12.8TB/s}
+    host: {capacity_bytes: 4096GB}
+    nvme: {capacity_bytes: 122.88TB, read_bytes_per_s: 118.4GB/s}
+    sata: {capacity_bytes: 7.68TB, read_bytes_per_s: 1.12GB/s}
+  peak_flops_per_s:
+    fp16: 6.016e15
+    bf16: 6.016e15
+    fp32: 1.584e15
+    int8: 12.0e15
+  source:
+    ref: "Atlas 800T A3 Technical Whitepaper 07 Table 7-1 and product page: 8 NPU modules x 128 GB HBM = 1024 GB (8 x 2 x 1600 GB/s = 25.6 TB/s aggregate), 8 x 752 TFLOPS FP16 = 6.016 PFLOPS FP16 dense, 8 x 198 TFLOPS FP32 = 1.584 PFLOPS FP32, 12.0 POPS INT8 per node (1.5 POPS per module), 64 DDR5 slots x 64 GB = 4096 GB host DRAM. Local storage totals: 8 NVMe bays x 15.36 TB ES3500P V7 = 122.88 TB and 2 SATA bays x 3.84 TB ES3521A V7 = 7.68 TB; read totals are 8 x 14.8 GB/s = 118.4 GB/s and 8 x 140 MB/s = 1.12 GB/s."
+    confidence: vendor_doc
+device:
+  paths:
+    - id: hbm0
+      read_bytes_per_s: 1.6TB/s
+      source:
+        ref: "Die 0 HBM subsystem: 2 x 1600 GB/s per dual-die module = 1600 GB/s per die (Atlas 800T A3 Technical Whitepaper 07 Table 7-1: 128 GB per module, max bandwidth 2*1600 GB/s; CloudMatrix384 arXiv:2506.12708v3 Section 3.3.1: two identical dies share eight on-package memory stacks). Streaming roofline only (latency_ns omitted)."
+        confidence: vendor_doc
+    - id: hbm1
+      read_bytes_per_s: 1.6TB/s
+      source:
+        ref: "Die 1 HBM subsystem: second 1600 GB/s half of the 128 GB dual-die module (Atlas 800T A3 Technical Whitepaper 07 Table 7-1: max bandwidth 2*1600 GB/s; CloudMatrix384 arXiv:2506.12708v3 Section 3.3.1). Streaming roofline only."
+        confidence: vendor_doc
+    - id: ub_host
+      read_bytes_per_s: 392GB/s
+      write_bytes_per_s: 392GB/s
+      duplex: full
+      via: [ub_l1_switch, host_dram]
+      source:
+        ref: "NPU-to-host path through the on-board UB plane: each module has 784 GB/s bidirectional D2D/UB bandwidth (Atlas 800T A3 whitepaper Table 7-1; product page), i.e. 392 GB/s per direction; all 4 CPUs and 8 NPUs connect to the 7 on-board UB switch chips (CloudMatrix384 arXiv:2506.12708v3 Section 3.3.2). Streaming ceiling only (latency_ns omitted)."
+        confidence: vendor_doc
+    - id: nvme_storage
+      read_bytes_per_s: 14.8GB/s
+      write_bytes_per_s: 11GB/s
+      duplex: full
+      via: [ub_l1_switch]
+      source:
+        ref: "Local NVMe path per module: one of the node's 8 x 2.5-inch NVMe bays per NPU module (Atlas 800T A3 whitepaper Section 6.7.1.1 and Table 7-1: max 8 NVMe drives) and Huawei ES3500P V7 sequential read/write up to 14.8/11 GB/s over PCIe 5.0 x4 (Huawei ES3000 V7 product page https://e.huawei.com/cn/products/computing/kunpeng/components/nvmessd; ES3000 V7 series brochure 25H2 https://e.huawei.com/cn/documents/solutions/computing/396fa5acac9344098956958887cbf78e, Technical Parameters). Equal-share upper bound per module; storage is scratch only. Streaming ceiling only (latency_ns omitted)."
+        confidence: vendor_doc
+    - id: sata_storage
+      read_bytes_per_s: 140MB/s
+      write_bytes_per_s: 132.5MB/s
+      duplex: full
+      via: [ub_l1_switch]
+      source:
+        ref: "Local SATA path per module: two of the node's 2 x 2.5-inch SATA bays (Atlas 800T A3 whitepaper Section 6.7.1.1 and Table 7-1: max 2 SATA drives) shared equally by 8 NPU modules; Huawei ES3521A V7 SATA SSD sequential read/write up to 560/530 MB/s per drive (ES3521A V7 brochure 25H2 https://e.huawei.com/cn/documents/solutions/computing/3dd4ceb926d443b480bbf365255d4244, Technical Parameters), giving 2 x 560 / 8 = 140 MB/s read and 2 x 530 / 8 = 132.5 MB/s write per module. Equal-share upper bound; modeled with machine-v1's local-flash nvme tier kind because the schema has no SATA kind; storage is scratch only. Streaming ceiling only (latency_ns omitted)."
+        confidence: vendor_doc
+    - id: roce
+      read_bytes_per_s: 50GB/s
+      write_bytes_per_s: 50GB/s
+      duplex: full
+      via: [roce_l1_cdr, roce_uplink]
+      source:
+        ref: "Each NPU module has 2 x 200G Ethernet parameter-plane ports = 400 Gb/s = 50 GB/s line rate per direction (Atlas 800T A3 whitepaper Section 5/Table 7-1: each NPU module outputs 2*200G Ethernet; product page: 8 x 400GE QSFP-DD interfaces direct). Streaming ceiling only."
+        confidence: vendor_doc
+  tiers:
+    - name: hbm0
+      kind: hbm
+      path: hbm0
+      capacity_bytes: 64GB
+      kv_formats: [bf16, fp16]
+      uses: [weights, kv, scratch]
+      source:
+        ref: "One 64 GB HBM die-half of the 128 GB dual-die module (Atlas 800T A3 whitepaper Table 7-1: 128 GB per module at 2*1600 GB/s; CloudMatrix384 arXiv:2506.12708v3 Section 3.3.1: two dies; MonoKV arXiv:2612.31925v1 Section 5.1: 16 NPU dies per 8-module node with 64 GB HBM/die). BF16/FP16 KV; no native FP8 on Ascend 910."
+        confidence: vendor_doc
+    - name: hbm1
+      kind: hbm
+      path: hbm1
+      capacity_bytes: 64GB
+      kv_formats: [bf16, fp16]
+      uses: [weights, kv, scratch]
+      source:
+        ref: "Second 64 GB HBM die-half of the 128 GB dual-die module (Atlas 800T A3 whitepaper Table 7-1; CloudMatrix384 arXiv:2506.12708v3 Section 3.3.1 two-die package; MonoKV arXiv:2612.31925v1 Section 5.1: 64 GB HBM per die). BF16/FP16 KV; no native FP8."
+        confidence: vendor_doc
+    - name: host
+      kind: host
+      path: ub_host
+      capacity_bytes: 512GB
+      uses: [scratch]
+      source:
+        ref: "Equal share of the node's maximum 4096 GB host DRAM (64 DDR5 DIMM slots x 64 GB max; Atlas 800T A3 whitepaper Table 7-1 and Section 6.5.2.3 Table 6-7) over 8 NPU modules = 512 GB per module upper bound. Staging/scratch only: Ascend engines do not decode KV from host DRAM."
+        confidence: vendor_doc
+    - name: nvme
+      kind: nvme
+      path: nvme_storage
+      capacity_bytes: 15.36TB
+      uses: [scratch]
+      source:
+        ref: "One 2.5-inch NVMe bay per NPU module (8 bays / 8 modules) with a Huawei ES3500P V7 drive at its maximum 15.36 TB capacity (ES3000 V7 product page and brochure 25H2, Technical Parameters). Local data-cache/staging scratch only."
+        confidence: vendor_doc
+    - name: sata
+      kind: nvme
+      path: sata_storage
+      capacity_bytes: 960GB
+      uses: [scratch]
+      source:
+        ref: "Equal share of the node's 2 x 2.5-inch SATA bays (Atlas 800T A3 whitepaper Section 6.7.1.1/Table 7-1: max 2 SATA) with Huawei ES3521A V7 drives at their maximum 3.84 TB capacity: 2 x 3.84 TB / 8 modules = 0.96 TB per module upper bound (ES3521A V7 brochure 25H2, Technical Parameters). Local flash scratch only; machine-v1 has no SATA kind, so the local-flash nvme kind is used."
+        confidence: vendor_doc
+  compute:
+    peak_flops_per_s:
+      fp16: 752e12
+      bf16: 752e12
+      fp32: 198e12
+      int8: 1.5e15
+    efficiency: {decode: 0.7, prefill: 0.75, attention: 0.6}
+    source:
+      ref: "Per AI processor (module): 752 TFLOPS FP16 dense and 198 TFLOPS FP32 dense (Atlas 800T A3 Technical Whitepaper 07 Table 7-1, 752 TFLOPS configuration; product page rounds to 6.0 PFLOPS FP16 per 8-module node); 12.0 POPS INT8 per node / 8 = 1.5 POPS per module (product page); BF16 uses the same FP16/BF16 cube engines (CloudMatrix384 arXiv:2506.12708v3 Section 3.3.1). Block marked assumed because decode/prefill/attention efficiencies are uncalibrated defaults."
+      confidence: assumed
+topology:
+  - level: lingqu
+    devices: 8
+    bytes_per_s: 392GB/s
+    hop_ns: 200
+    shared: false
+    source:
+      ref: "8-module non-blocking full mesh on LingQu/UB through 7 on-board L1 switch chips (Atlas 800T A3 Technical Whitepaper 07 Table 7-1/Sections 2, 5, 6.6: 7 switch chips 1:1 non-blocking, 56 x 400 Gbps LingQu front-panel interfaces). Any two NPU modules have theoretical D2D bandwidth 784 GB/s bidirectional = 392 GB/s per direction (Atlas 800T A3 whitepaper Table 7-1; product page; Atlas 900 A3 SuperPoD product page); single-hop latency 200 ns from the Atlas 900 A3 SuperPoD product page (same LingQu UB fabric generation)."
+      confidence: vendor_doc
+shared_nodes:
+  - id: ub_l1_switch
+    bytes_per_s: 2.8TB/s
+    devices: all
+    source:
+      ref: "7 on-board L1 UB switch chips in the 8-NPU node (3 LingQu boards x 2 chips + 1 LingQu/Ethernet mixed board x 1 chip), 1:1 non-blocking; 56 x 400 Gbps LingQu bus interfaces = 56 x 400 Gb/s / 8 bits/B = 2.8 TB/s per direction node aggregate (Atlas 800T A3 Technical Whitepaper 07 Table 7-1/Sections 5 and 6.6; product page)."
+      confidence: vendor_doc
+  - id: host_dram
+    bytes_per_s: 1.2288TB/s
+    devices: all
+    source:
+      ref: "Node host DRAM peak in the maximum-capacity configuration: 64 DDR5 DIMMs x 64 GB = 4096 GB at 2 DIMMs per channel (2DPC), 4800 MT/s over 4 Kunpeng 920 CPUs x 8 channels = 32 channels: 32 x 8 B x 4800 MT/s = 1.2288 TB/s (Atlas 800T A3 Technical Whitepaper 07 Table 7-1 and Section 6.5.2.3 Table 6-7: 1DPC 5200 MT/s, 2DPC 4800 MT/s; 32 DIMMs at 5200 MT/s = 1.3312 TB/s at 2048 GB)."
+      confidence: vendor_doc
+  - id: roce_l1_cdr
+    bytes_per_s: 400GB/s
+    devices: all
+    source:
+      ref: "4 CDR chips on the LingQu/Ethernet mixed board carry the RoCE parameter-plane network: 8 NPU modules x 2 x 200G Ethernet = 3.2 Tb/s = 400 GB/s per direction downstream and 8 x 400GE QSFP-DD parameter-plane ports = 3.2 Tb/s = 400 GB/s per direction uplink, 1:1 non-blocking (Atlas 800T A3 Technical Whitepaper 07 Sections 5, 6.6.2 and Table 7-1; product page)."
+      confidence: vendor_doc
+  - id: roce_uplink
+    bytes_per_s: 400GB/s
+    devices: all
+    source:
+      ref: "Node parameter-plane egress: 8 x 400GE QSFP-DD interfaces direct = 8 x 400 Gb/s / 8 bits/B = 400 GB/s per direction shared by the 8 NPU modules (Atlas 800T A3 product page and Technical Whitepaper 07 Table 7-1/Sections 5 and 6.6.2: 8 x 400 Gbps parameter-plane interfaces, one 2x200G Ethernet pair per NPU module)."
+      confidence: vendor_doc
+capabilities:
+  hal_level: 0
+  decode_from_host: false
+vendor_rules:
+  - rule: "tensor/expert parallel across 1, 2, 4 or 8 Ascend 910 NPU modules over HCCL on the node's LingQu/UB full mesh, weights and KV resident in HBM"
+    source: "Huawei Atlas 800T A3 Technical Whitepaper 07 (8 NPU modules, 7 LingQu links per module, full mesh); CloudMatrix384 arXiv:2506.12708v3 Section 3.3.2 (single-tier UB plane within the node)"
+source:
+  ref: "Huawei Atlas 800T A3 SuperNode Technical Whitepaper 07 (2026-05-12) https://e.huawei.com/cn/documents/products/computing/90b631ded60d42b09bedfc9b790f355b, Atlas 800T A3 product page https://e.huawei.com/cn/products/computing/ascend/atlas-800t-a3, Atlas 900 A3 SuperPoD product page https://e.huawei.com/cn/products/computing/ascend/atlas-900-a3-superpod, Zuo et al. arXiv:2506.12708v3 (CloudMatrix384), MonoKV arXiv:2612.31925v1, RONDO arXiv:2612.00673v1, Huawei ES3000 V7 product page https://e.huawei.com/cn/products/computing/kunpeng/components/nvmessd and brochure 25H2 https://e.huawei.com/cn/documents/solutions/computing/396fa5acac9344098956958887cbf78e, Huawei ES3521A V7 brochure 25H2 https://e.huawei.com/cn/documents/solutions/computing/3dd4ceb926d443b480bbf365255d4244"
+  confidence: vendor_doc
