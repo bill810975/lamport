@@ -1,0 +1,71 @@
+# AMD Instinct MI300A 4-APU node: unified HBM3 per APU and an all-to-all xGMI 3 mesh.
+# Primary sources (checked 2026-12-23):
+# - AMD Instinct MI300A APU Data Sheet (PDF created 2025-06-16):
+#   https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/data-sheets/amd-instinct-mi300a-data-sheet.pdf
+# - Schieffer et al., "Inter-APU Communication on AMD MI300A Systems via Infinity Fabric: a Deep Dive",
+#   arXiv:2508.11298v2 (MEMSYs 2025): https://arxiv.org/abs/2508.11298
+# - Wahlgren et al., "Dissecting CPU-GPU Unified Physical Memory on AMD MI300A APUs",
+#   arXiv:2508.12743v1: https://arxiv.org/abs/2508.12743
+# - Jarmusch & Chandrasekaran, "Capability Gain from ISA to Shared Execution on AMD MI300A and MI250X",
+#   arXiv:2611.07198v1: https://arxiv.org/abs/2611.07198
+# The 256 MB Infinity Cache is a hardware cache, not a software memory tier, so it is omitted like
+# other GPU caches (gaudi3x8-roce.yaml). No separate host DRAM tier: each APU's 24 Zen 4 cores and
+# 228 CDNA3 CUs share the same 128 GB HBM3 coherently (data sheet p.1-2; arXiv:2508.12743 Sec. 2.2).
+# Six xGMI 3 links per APU, two per peer, 128 GB/s per direction per peer (arXiv:2508.11298 Sec. 2.2).
+schema: machine-v1
+name: mi300a4-xgmi
+description: "4x AMD Instinct MI300A APUs in one node: 128 GB unified HBM3 per APU and an all-to-all Infinity Fabric (xGMI 3) mesh"
+cost_kind: layerwise
+device_count: 4
+device:
+  paths:
+    - id: hbm
+      read_bytes_per_s: 5.3TB/s
+      latency_ns: 346
+      source:
+        ref: "5.3 TB/s max. peak theoretical HBM3 bandwidth and 8192-bit interface (AMD Instinct MI300A APU Data Sheet p.1 specifications, p.2); 346 ns local GPU HBM pointer-chase latency measured on MI300A (Schieffer et al., arXiv:2508.11298v2 Sec. 5.1 p.6; Wahlgren et al., arXiv:2508.12743v1 Sec. 4.1 p.6 reports 333-350 ns)."
+        confidence: paper
+  tiers:
+    - name: hbm
+      kind: hbm
+      path: hbm
+      capacity_bytes: 128GB
+      kv_formats: [bf16, fp8]
+      uses: [weights, kv, scratch]
+      source:
+        ref: "128 GB unified HBM3 shared coherently by CPU and GPU (AMD Instinct MI300A APU Data Sheet p.1 and p.2; Wahlgren et al., arXiv:2508.12743v1 Sec. 2.2 p.2 gives eight 16 GiB stacks = 128 GiB; decimal 128 GB used). KV formats bf16/fp8 follow CDNA3 FP8 compute support (data sheet p.1, FP8 1,961.2 TFLOP/s dense) and the upstream MI300X machine-file convention."
+        confidence: vendor_doc
+  compute:
+    peak_flops_per_s:
+      fp32: 122.6e12
+      tf32: 490.3e12
+      bf16: 980.6e12
+      fp16: 980.6e12
+      fp8: 1961.2e12
+      int8: 1961.2e12
+    efficiency:
+      decode: 0.60
+      prefill: 0.60
+      attention: 0.60
+    source:
+      ref: "Dense peaks from AMD Instinct MI300A APU Data Sheet p.1: HPC table FP32 matrix 122.6 TFLOP/s; AI table TF32 490.3, FP16 980.6, BFLOAT16 980.6, FP8 1,961.2, INT8 1,961.2 TFLOP/s (no-sparsity column). Efficiencies 0.60 = measured BF16 hipBLASLt/rocBLAS peak 590 TFLOP/s, printed as 60% of the 980.6 TFLOP/s peak (Jarmusch & Chandrasekaran, arXiv:2611.07198v1 Table IV p.5; FP16 hipBLASLt 565 TFLOP/s = 58%, FP8 1,080 TFLOP/s = 55%). All three use the same measured BF16 matrix-core efficiency because no attention-specific efficiency is published; FP8 plans are optimistic by ~9% (55% vs 60%)."
+      confidence: paper
+topology:
+  - level: xgmi
+    devices: 4
+    bytes_per_s: 384GB/s
+    link_bytes_per_s: 128GB/s
+    hop_ns: 690
+    source:
+      ref: "Typical 4-APU configuration: six Infinity Fabric interfaces per APU dedicated to inter-APU xGMI 3, 128 GB/s bidirectional per interface = 64 GB/s per direction, two links to each of the three peers = 128 GB/s per direction per peer (384 GB/s per APU per direction aggregate), all four APUs directly connected (AMD Instinct MI300A APU Data Sheet p.2: six interfaces, 384 GB/s peer-to-peer per APU; Schieffer et al., arXiv:2508.11298v2 Sec. 2.2 p.3: 16-bit x 32 GT/s = 64 GB/s per direction per link, two links per peer, 128 GB/s per direction; Sec. 2.2 p.2: four MI300A grouped onto one board). hop_ns 690 = measured remote GPU HBM access latency across one direct xGMI hop on the same 4-APU node (arXiv:2508.11298v2 Sec. 5.1 p.6: local GPU 346 ns, remote GPU 690 ns)."
+      confidence: paper
+shared_nodes: []
+capabilities:
+  hal_level: 0
+  decode_from_host: false
+vendor_rules:
+  - rule: "tensor parallel across 1, 2 or 4 APUs over the all-to-all xGMI mesh; KV cache and weights in each APU's local unified HBM3 (no separate host-memory tier; CPU and GPU share the same HBM3)."
+    source: "AMD Instinct MI300A APU Data Sheet p.1-2; Schieffer et al., arXiv:2508.11298v2 Sec. 2; Wahlgren et al., arXiv:2508.12743v1 Sec. 2.2"
+source:
+  ref: "AMD Instinct MI300A APU Data Sheet (2025-06-16), https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/data-sheets/amd-instinct-mi300a-data-sheet.pdf; inter-APU fabric arXiv:2508.11298v2; unified memory arXiv:2508.12743v1; compute efficiency arXiv:2611.07198v1. See per-field refs."
+  confidence: paper
