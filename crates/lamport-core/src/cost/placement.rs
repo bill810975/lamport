@@ -377,6 +377,8 @@ enum AggregatedSolve {
     /// Problem does not qualify for subset aggregation (e.g., > 5 latency paths); fall back to
     /// the standard per-stage MILP.
     Fallback,
+    /// The built aggregated MILP.
+    Built(HalAggregated),
 }
 
 /// Active latency paths and valid path-usage masks for one layer type in `Mode::Hal`.
@@ -396,6 +398,50 @@ struct MaskCols {
     z_idx: usize,
     /// Per active class index -> list of `(tier_idx, col_idx)`.
     x_cols: Vec<Vec<(usize, usize)>>,
+}
+
+/// Built subset-aggregated `Mode::Hal` stage MILP and what reconstruction from its solution
+/// needs.
+#[allow(clippy::struct_excessive_bools)]
+struct HalAggregated {
+    milp: Milp,
+    all_mask_cols: Vec<Vec<MaskCols>>,
+    type_infos: Vec<TypeMaskInfo>,
+    nt: usize,
+    n_types: usize,
+    xh_base: usize,
+    xe_base: usize,
+    xd_base: usize,
+    need_xe_vars: bool,
+    has_draft: bool,
+    has_emb: bool,
+    has_head: bool,
+}
+
+/// A stage's exact MILP as built for one stage of a batch solve.
+enum StageMilp {
+    /// The subset-aggregated `Mode::Hal` problem, with its reconstruction data.
+    Aggregated(Box<HalAggregated>, Milp),
+    /// The standard problem (`Mode::Engine`, or `Mode::Hal` with more than 5 latency paths).
+    Standard(Milp),
+    /// Settled without a MILP (aggregation proven infeasible).
+    Solved(Option<StageSolution>),
+}
+
+impl StageMilp {
+    fn milp(&self) -> Option<&Milp> {
+        match self {
+            StageMilp::Aggregated(_, m) | StageMilp::Standard(m) => Some(m),
+            StageMilp::Solved(_) => None,
+        }
+    }
+
+    fn solved(&self) -> Option<&StageSolution> {
+        match self {
+            StageMilp::Solved(s) => s.as_ref(),
+            StageMilp::Aggregated(_, _) | StageMilp::Standard(_) => None,
+        }
+    }
 }
 
 pub(crate) type StageMilpCache = HashMap<StageMilpKey, Option<StageSolution>>;
@@ -1100,6 +1146,9 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
     /// optimality and feasibility exactly. Replacing `N * np` binary indicators with `<= 2^np`
     /// integer subset counts `m_{k,mask}` yields the exact same optimal objective and reconstructs
     /// a provably optimal per-layer placement.
+    ///
+    /// The aggregated problem is small, so the exact lexicographic solve (decision 0017) runs on
+    /// it directly.
     #[allow(
         clippy::too_many_lines,
         clippy::needless_range_loop,
@@ -1112,7 +1161,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
         slice: &[usize],
         has_emb: bool,
         has_head: bool,
-    ) -> Result<AggregatedSolve, CostError> {
+    ) -> AggregatedSolve {
         let mv = &self.cm.mv;
         let (nt, np) = (self.tiers.len(), mv.num_paths());
         let n_types = self.type_terms.len();
@@ -1134,7 +1183,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
             for c in 0..3 {
                 if lt.stored[c] == 0.0 && lt.read[c] == 0.0 {
                     let Some(f) = self.first_valid_tier_fraction(c) else {
-                        return Ok(AggregatedSolve::Solved(None));
+                        return AggregatedSolve::Solved(None);
                     };
                     dummy_fracs[c] = Some(f);
                 } else {
@@ -1159,7 +1208,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
             }
             if lat_paths.len() > 5 {
                 // Fall back to standard stage MILP when path count exceeds 5 (> 32 subsets).
-                return Ok(AggregatedSolve::Fallback);
+                return AggregatedSolve::Fallback;
             }
             let n_masks = 1u32 << lat_paths.len();
             let mut masks = Vec::with_capacity(n_masks as usize);
@@ -1184,7 +1233,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
                 }
             }
             if masks.is_empty() {
-                return Ok(AggregatedSolve::Solved(None));
+                return AggregatedSolve::Solved(None);
             }
             type_infos.push(TypeMaskInfo {
                 tid,
@@ -1445,12 +1494,57 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
             (pb, all_mask_cols, xh_base, xe_base, xd_base, zd_idx)
         };
 
-        // The aggregated problem is small, so the exact lexicographic solve (decision 0017)
-        // runs on it directly.
         let (milp, all_mask_cols, xh_base, xe_base, xd_base, _) = build_pb();
-        let Some((xs, obj_us)) = solve_canonical(&milp, None)? else {
-            return Ok(AggregatedSolve::Solved(None));
+        let build = HalAggregated {
+            milp,
+            all_mask_cols,
+            type_infos,
+            nt,
+            n_types,
+            xh_base,
+            xe_base,
+            xd_base,
+            need_xe_vars,
+            has_draft,
+            has_emb,
+            has_head,
         };
+        AggregatedSolve::Built(build)
+    }
+
+    /// Reconstruct a `Mode::Hal` stage's placement from the solution `xs` of its aggregated
+    /// MILP (objective `obj_us`).
+    #[allow(
+        clippy::too_many_lines,
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn reconstruct_hal_aggregated(
+        &self,
+        slice: &[usize],
+        build: &HalAggregated,
+        xs: &[f64],
+        obj_us: f64,
+    ) -> AggregatedSolve {
+        let HalAggregated {
+            all_mask_cols,
+            type_infos,
+            nt,
+            n_types,
+            xh_base,
+            xe_base,
+            xd_base,
+            need_xe_vars,
+            has_draft,
+            has_emb,
+            has_head,
+            ..
+        } = build;
+        let (nt, n_types) = (*nt, *n_types);
+        let (xh_base, xe_base, xd_base) = (*xh_base, *xe_base, *xd_base);
+        let (need_xe_vars, has_draft, has_emb, has_head) =
+            (*need_xe_vars, *has_draft, *has_emb, *has_head);
 
         // Reconstruct per-type layer lists in canonical order (decision 0017): groups that use
         // `first_slow_path` go to the type's latest layers, and within each, slower groups later.
@@ -1464,7 +1558,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
                     let m_val = xs[mc.m_idx];
                     let m_int = m_val.round();
                     if (m_val - m_int).abs() > 1e-4 || m_int < -1e-4 {
-                        return Ok(AggregatedSolve::Fallback);
+                        return AggregatedSolve::Fallback;
                     }
                     let count = m_int as usize;
                     if count == 0 {
@@ -1496,7 +1590,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
                     groups.push((uses_slow, z_per, count, layer_fracs));
                 }
                 if total_assigned != info.cnt {
-                    return Ok(AggregatedSolve::Fallback);
+                    return AggregatedSolve::Fallback;
                 }
                 groups.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
                 let out = &mut per_type_layers[info.tid];
@@ -1527,28 +1621,64 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
         };
         let draft = has_draft.then(|| self.to_fractions(&xs[xd_base..xd_base + nt]));
 
-        Ok(AggregatedSolve::Solved(Some(StageSolution {
+        AggregatedSolve::Solved(Some(StageSolution {
             layers,
             head,
             emb,
             draft,
             obj_us,
-        })))
+        }))
     }
 
-    /// Standard per-stage exact MILP (used for `Mode::Engine` and as fallback for `Mode::Hal`
-    /// when a machine has more than 5 latency paths).
+    /// The stage's exact MILP, built wherever it falls: the subset-aggregated problem for
+    /// `Mode::Hal` (or `AggregatedSolve::Solved` when it is settled without a MILP), the
+    /// standard problem otherwise.
+    fn build_stage_milp(&self, slice: &[usize], has_emb: bool, has_head: bool) -> StageMilp {
+        if self.mode == Mode::Hal {
+            match self.solve_stage_milp_hal_aggregated(slice, has_emb, has_head) {
+                AggregatedSolve::Built(build) => {
+                    let milp = build.milp.clone();
+                    return StageMilp::Aggregated(Box::new(build), milp);
+                }
+                AggregatedSolve::Solved(res) => return StageMilp::Solved(res),
+                AggregatedSolve::Fallback => {}
+            }
+        }
+        StageMilp::Standard(self.build_stage_milp_standard(slice, has_emb, has_head))
+    }
+
+    /// Reconstruct the stage's placement from the solution `xs` of its MILP `m` (objective
+    /// `obj_us`), by the builder that made `m`.
+    fn reconstruct_stage_milp(
+        &self,
+        slice: &[usize],
+        has_emb: bool,
+        has_head: bool,
+        m: &StageMilp,
+        xs: &[f64],
+        obj_us: f64,
+    ) -> Option<StageSolution> {
+        match m {
+            StageMilp::Aggregated(build, _) => {
+                match self.reconstruct_hal_aggregated(slice, build, xs, obj_us) {
+                    AggregatedSolve::Solved(sol) => sol,
+                    AggregatedSolve::Fallback | AggregatedSolve::Built(_) => None,
+                }
+            }
+            StageMilp::Solved(res) => res.clone(),
+            StageMilp::Standard(_) => {
+                Some(self.reconstruct_stage_milp_standard(slice, has_emb, has_head, xs, obj_us))
+            }
+        }
+    }
+
+    /// The stage's exact MILP in `Mode::Engine`, or the standard fallback for `Mode::Hal`.
     #[allow(
         clippy::too_many_lines,
         clippy::needless_range_loop,
         clippy::cast_precision_loss
     )]
-    fn solve_stage_milp_standard(
-        &self,
-        slice: &[usize],
-        has_emb: bool,
-        has_head: bool,
-    ) -> Result<Option<StageSolution>, CostError> {
+    fn build_stage_milp_standard(&self, slice: &[usize], has_emb: bool, has_head: bool) -> Milp {
         let mv = &self.cm.mv;
         let (nl, nt, np) = (slice.len(), self.tiers.len(), mv.num_paths());
         let engine = self.mode == Mode::Engine;
@@ -1587,7 +1717,6 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
         }
         let mut col_count = nl * 3 * nt + nl + nl * np;
 
-        let xh_base = col_count;
         let xh: Vec<_> = if has_head {
             col_count += nt;
             (0..nt)
@@ -1605,9 +1734,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
             pb.add_column(1.0, 0.0..)
         });
         let need_xe_vars = has_emb && !self.tied_shared;
-        let xe_base = col_count;
         let xe: Vec<_> = if need_xe_vars {
-            col_count += nt;
             (0..nt)
                 .map(|t| {
                     let col = pb.add_column_with_integrality(0.0, 0.0..=self.weight_hi[t], engine);
@@ -1619,7 +1746,6 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
             Vec::new()
         };
         let has_draft = has_head && self.drafter.is_some();
-        let xd_base = col_count;
         let xd: Vec<_> = if has_draft {
             (0..nt)
                 .map(|t| {
@@ -1786,9 +1912,34 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
             pb.add_row(..=CAP_RHS, &row);
         }
 
-        let Some((xs, obj_us)) = solve_canonical(&pb, None)? else {
-            return Ok(None);
-        };
+        pb
+    }
+
+    /// Reconstruct the stage's placement from the solution `xs` of its standard MILP
+    /// (objective `obj_us`).
+    #[allow(
+        clippy::too_many_lines,
+        clippy::needless_range_loop,
+        clippy::cast_precision_loss
+    )]
+    fn reconstruct_stage_milp_standard(
+        &self,
+        slice: &[usize],
+        has_emb: bool,
+        has_head: bool,
+        xs: &[f64],
+        obj_us: f64,
+    ) -> StageSolution {
+        let (nl, nt) = (slice.len(), self.tiers.len());
+        let need_xe_vars = has_emb && !self.tied_shared;
+        let has_draft = has_head && self.drafter.is_some();
+        let xh_base = nl * 3 * nt + nl + nl * self.cm.mv.num_paths();
+        let zh = has_head;
+        let xe_base = xh_base + if zh { nt + 1 } else { 0 };
+        let xd_base = xe_base + if need_xe_vars { nt } else { 0 };
+        let xd = has_draft;
+        let _ = xd;
+
         let mut layers = Vec::with_capacity(nl);
         for l in 0..nl {
             let get = |c: usize| self.to_fractions(&xs[(l * 3 + c) * nt..(l * 3 + c + 1) * nt]);
@@ -1803,28 +1954,181 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
             None
         };
         let draft = has_draft.then(|| self.to_fractions(&xs[xd_base..xd_base + nt]));
-        Ok(Some(StageSolution {
+        StageSolution {
             layers,
             head,
             emb,
             draft,
             obj_us,
-        }))
+        }
     }
 
-    fn solve_stage_milp(
+    /// Solve the given stages as [`solve_canonical`] solves each one alone.
+    ///
+    /// The stages' branch-and-bound MILPs are combined into one block-diagonal MILP with zero
+    /// gaps (`mip_rel_gap = mip_abs_gap = 0` in [`solve_exact`]), so each block reaches its own
+    /// optimum: every time coefficient is non-negative, so no block's gap is hidden by
+    /// another's. Integral relaxations keep the relaxation's integral solution instead (the
+    /// branch-and-bound is skipped); the canonical MILP then fixes the integer columns from
+    /// that solution exactly as [`solve_canonical`] does, and steps 3 and 4 (the time LP's
+    /// optimal face, the canonical LP, [`exact_vertex`]) run per stage, so the tie choice is
+    /// the stage's own. Batched solutions are checked against each stage's own relaxation
+    /// value and integrality; a stage that fails, or more than [`MAX_BATCH_REJECTS`], is solved
+    /// alone as in [`solve_canonical`].
+    #[allow(clippy::too_many_lines)]
+    fn solve_stage_milp_batch(
         &self,
-        slice: &[usize],
-        has_emb: bool,
-        has_head: bool,
-    ) -> Result<Option<StageSolution>, CostError> {
-        if self.mode == Mode::Hal
-            && let AggregatedSolve::Solved(res) =
-                self.solve_stage_milp_hal_aggregated(slice, has_emb, has_head)?
-        {
-            return Ok(res);
+        keys: &[StageMilpKey],
+    ) -> Result<Vec<Option<StageSolution>>, CostError> {
+        let mut built: Vec<StageMilp> = Vec::with_capacity(keys.len());
+        for key in keys {
+            built.push(self.build_stage_milp(&key.types, key.has_emb, key.has_head));
         }
-        self.solve_stage_milp_standard(slice, has_emb, has_head)
+        let mut first: Vec<Option<Solved>> = Vec::with_capacity(keys.len());
+        let mut lp_val: Vec<f64> = Vec::with_capacity(keys.len());
+        let mut mip: Vec<usize> = Vec::new();
+        for (i, m) in built.iter().enumerate() {
+            let Some(milp) = m.milp() else {
+                first.push(None);
+                lp_val.push(f64::NAN);
+                continue;
+            };
+            let mut relaxed = milp.clone();
+            relaxed.relax();
+            let sol = solve_exact(relaxed.problem(false), false, None)?;
+            lp_val.push(sol.as_ref().map_or(f64::NAN, |s| s.fun));
+            let integral = sol.as_ref().is_some_and(|s| {
+                milp.int
+                    .iter()
+                    .zip(&s.x)
+                    .all(|(&int, &v)| !int || (v - v.round()).abs() <= 1e-9)
+            });
+            if integral || !milp.int.iter().any(|&b| b) {
+                first.push(sol);
+            } else {
+                first.push(None);
+                mip.push(i);
+            }
+        }
+        if !mip.is_empty() {
+            let blocks: Vec<Milp> = mip
+                .iter()
+                .map(|&i| {
+                    let mut b = built[i].milp().expect("fractional").clone();
+                    let cap: f64 = b.time.iter().sum::<f64>().max(1.0) * 10.0;
+                    for v in 0..b.int.len() {
+                        if b.int[v] && b.hi[v].is_finite() {
+                            b.hi[v] = b.hi[v].min(cap);
+                        }
+                    }
+                    b
+                })
+                .collect();
+            let combined = block_diagonal(&blocks);
+            let Some(solved) = solve_exact(combined.problem(false), true, None)? else {
+                return self.solve_stage_milp_sequential(keys);
+            };
+            let mut off = 0;
+            let mut rejects = 0usize;
+            for (&i, block) in mip.iter().zip(&blocks) {
+                let m = built[i].milp().expect("milp");
+                let len = block.num_columns();
+                let mut x = solved.x[off..off + len].to_vec();
+                off += len;
+                let mut integral = true;
+                for (v, &int) in x.iter_mut().zip(&m.int) {
+                    if int {
+                        if (*v - v.round()).abs() > 1e-9 {
+                            integral = false;
+                        }
+                        *v = v.round();
+                    }
+                }
+                let lp = lp_val[i];
+                let mut relaxed = m.clone();
+                relaxed.relax();
+                let ok = integral
+                    && x.iter().zip(&m.lo).all(|(v, lo)| *v >= lo - 1e-6)
+                    && x.iter().zip(&m.hi).all(|(v, hi)| *v <= hi + 1e-6)
+                    && relaxed.rows.iter().all(|r| {
+                        let act: f64 = r.coefs.iter().map(|&(j, a)| a * x[j]).sum();
+                        let tol = 1e-6 * (1.0 + r.lo.abs().max(r.hi.abs()));
+                        act >= r.lo - tol && act <= r.hi + tol
+                    });
+                let fun: f64 = m.time.iter().zip(&x).map(|(c, v)| c * v).sum();
+                if ok && fun <= lp + 1e-6 * (1.0 + lp.abs()) {
+                    first[i] = Some(Solved {
+                        x,
+                        fun,
+                        row_dual: Vec::new(),
+                        col_dual: Vec::new(),
+                    });
+                    continue;
+                }
+                rejects += 1;
+            }
+            if rejects > MAX_BATCH_REJECTS {
+                return self.solve_stage_milp_sequential(keys);
+            }
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for (i, key) in keys.iter().enumerate() {
+            if built[i].milp().is_none() {
+                out.push(built[i].solved().cloned());
+                continue;
+            }
+            let Some(first_sol) = &first[i] else {
+                out.push(
+                    self.solve_stage_milp_sequential(&keys[i..=i])?
+                        .pop()
+                        .expect("one stage"),
+                );
+                continue;
+            };
+            let milp = built[i].milp().expect("milp");
+            let (xs, obj_us) = if milp.int.iter().any(|&b| b) {
+                let mut fixed = milp.clone();
+                fixed.fix_integers(&first_sol.x);
+                canonical_vertex(&fixed)?
+            } else {
+                (first_sol.x.clone(), first_sol.fun)
+            };
+            out.push(self.reconstruct_stage_milp(
+                &key.types,
+                key.has_emb,
+                key.has_head,
+                &built[i],
+                &xs,
+                obj_us,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Solve each stage alone as [`solve_canonical`] does, in the order of `keys`.
+    fn solve_stage_milp_sequential(
+        &self,
+        keys: &[StageMilpKey],
+    ) -> Result<Vec<Option<StageSolution>>, CostError> {
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            let built = self.build_stage_milp(&key.types, key.has_emb, key.has_head);
+            let sol = match built.milp() {
+                None => built.solved().cloned(),
+                Some(milp) => solve_canonical(milp, None)?.and_then(|(xs, obj)| {
+                    self.reconstruct_stage_milp(
+                        &key.types,
+                        key.has_emb,
+                        key.has_head,
+                        &built,
+                        &xs,
+                        obj,
+                    )
+                }),
+            };
+            out.push(sol);
+        }
+        Ok(out)
     }
 
     fn constant(&self) -> Result<f64, CostError> {
@@ -1886,6 +2190,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
 
         // Stages share no variables or capacity rows: solve each unique stage once and cache.
         let mut stage_keys: Vec<StageMilpKey> = Vec::with_capacity(sizes.len());
+        let mut missing: Vec<StageMilpKey> = Vec::new();
         start = 0;
         for (s, &n) in sizes.iter().enumerate() {
             let slice = &layer_types[start..start + n as usize];
@@ -1895,17 +2200,19 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
                 has_emb: s == 0,
                 has_head: s == last,
             };
-            if !stage_cache.contains_key(&key) {
-                let sol = self.solve_stage_milp(slice, key.has_emb, key.has_head)?;
-                if sol.is_none() {
-                    stage_cache.insert(key, None);
-                    return Ok(None);
-                }
-                stage_cache.insert(key.clone(), sol);
-            } else if stage_cache[&key].is_none() {
-                return Ok(None);
+            if !stage_cache.contains_key(&key) && !missing.contains(&key) {
+                missing.push(key.clone());
             }
             stage_keys.push(key);
+        }
+        if !missing.is_empty() {
+            let solved = self.solve_stage_milp_batch(&missing)?;
+            for (key, sol) in missing.into_iter().zip(solved) {
+                stage_cache.insert(key, sol);
+            }
+        }
+        if stage_keys.iter().any(|key| stage_cache[key].is_none()) {
+            return Ok(None);
         }
 
         let mut fun = 0.0;
@@ -2019,6 +2326,29 @@ impl MilpRow {
     }
 }
 
+/// The block-diagonal sum of independent problems: every column, bound, integrality flag and
+/// row of `blocks`. Its feasible set is the product of theirs, and a linear objective is
+/// optimal at the concatenation of the blocks' optima.
+pub(crate) fn block_diagonal(blocks: &[Milp]) -> Milp {
+    let mut combined = Milp::default();
+    for m in blocks {
+        let off = combined.time.len();
+        combined.time.extend_from_slice(&m.time);
+        combined.canon.extend_from_slice(&m.canon);
+        combined.lo.extend_from_slice(&m.lo);
+        combined.hi.extend_from_slice(&m.hi);
+        combined.int.extend_from_slice(&m.int);
+        for row in &m.rows {
+            combined.rows.push(MilpRow {
+                lo: row.lo,
+                hi: row.hi,
+                coefs: row.coefs.iter().map(|&(j, a)| (j + off, a)).collect(),
+            });
+        }
+    }
+    combined
+}
+
 impl Milp {
     pub(crate) fn add_column<R: RangeBounds<f64>>(&mut self, time: f64, range: R) -> usize {
         self.add_column_with_integrality(time, range, false)
@@ -2074,6 +2404,11 @@ impl Milp {
     /// The LP relaxation: every column continuous.
     pub(crate) fn relax(&mut self) {
         self.int.fill(false);
+    }
+
+    /// Number of columns.
+    pub(crate) fn num_columns(&self) -> usize {
+        self.time.len()
     }
 
     /// Fix every integer column at its value in `x` (rounded), leaving an LP.
@@ -2237,6 +2572,8 @@ fn solve_exact(
         model.set_option("mip_abs_gap", 0.0);
         model.set_option("time_limit", 60.0);
     }
+    model.set_option("simplex_dual_edge_weight_strategy", 0);
+    model.set_option("simplex_strategy", 1);
     if let Some(x) = start {
         // Only a hint: a rejected start leaves the search as it was.
         let _ = model.try_set_solution(Some(x), None, None, None);
@@ -2293,6 +2630,51 @@ pub(crate) fn solve_mip(
     solve_exact(m.problem(canonical), true, start)
 }
 
+/// The canonical MILP of [`solve_canonical`] for a stage whose time MILP returned the solution
+/// `first_x` (starting from `start` if given) with objective `first_fun`; the time row holds
+/// every time-optimal placement of the stage.
+fn canonical_held(m: &Milp, first_x: &[f64], first_fun: f64) -> Milp {
+    let mut held = m.clone();
+    // Held at the larger of the solver's optimum and its value with the integer columns
+    // rounded: a solution within the solver's tolerance of integral can report slightly
+    // less than any integral one reaches.
+    let rounded: f64 = (0..m.time.len())
+        .map(|j| {
+            m.time[j]
+                * if m.int[j] {
+                    first_x[j].round()
+                } else {
+                    first_x[j]
+                }
+        })
+        .sum();
+    let bound = first_fun.max(rounded) * (1.0 + CANON_REL_SLACK) + CANON_ABS_SLACK_US;
+    let time_cols: Vec<_> = (0..m.time.len())
+        .filter(|&j| m.time[j] != 0.0)
+        .map(|j| (j, m.time[j]))
+        .collect();
+    held.add_row(..=bound, time_cols);
+    held
+}
+
+/// Steps 3 and 4 of [`solve_canonical`], with `own`: the stage's problem with its integer
+/// columns fixed at the canonical choice.
+fn canonical_vertex(own: &Milp) -> Result<(Vec<f64>, f64), CostError> {
+    let fail = |what: &str| CostError::Plan(format!("canonical placement: {what}"));
+    let timed = solve_exact(own.problem(false), false, None)?
+        .ok_or_else(|| fail("the integer choice has no placement"))?;
+    let face = own.optimal_face(&timed);
+    let canon = solve_exact(face.problem(true), false, None)?
+        .ok_or_else(|| fail("no placement on the time-optimal face"))?;
+    let xs = exact_vertex(&face, &canon.x).unwrap_or_else(|| {
+        #[cfg(test)]
+        INEXACT.with(|c| c.set(c.get() + 1));
+        canon.x.clone()
+    });
+    let fun = own.time.iter().zip(&xs).map(|(c, v)| c * v).sum();
+    Ok((xs, fun))
+}
+
 /// Lexicographic placement of one stage (decision 0017): the time optimum, then the canonical
 /// optimum among time-optimal solutions, recomputed exactly. Returns the columns and their time
 /// objective (microseconds), both independent of the solver path.
@@ -2313,44 +2695,16 @@ pub(crate) fn solve_canonical(
     };
     let mut fixed = m.clone();
     if m.int.iter().any(|&i| i) {
-        let mut held = m.clone();
-        // Held at the larger of the solver's optimum and its value with the integer columns
-        // rounded: a solution within the solver's tolerance of integral can report slightly
-        // less than any integral one reaches.
-        let rounded: f64 = (0..m.time.len())
-            .map(|j| {
-                m.time[j]
-                    * if m.int[j] {
-                        first.x[j].round()
-                    } else {
-                        first.x[j]
-                    }
-            })
-            .sum();
-        let bound = first.fun.max(rounded) * (1.0 + CANON_REL_SLACK) + CANON_ABS_SLACK_US;
-        let time_cols: Vec<_> = (0..m.time.len())
-            .filter(|&j| m.time[j] != 0.0)
-            .map(|j| (j, m.time[j]))
-            .collect();
-        held.add_row(..=bound, time_cols);
+        let held = canonical_held(m, &first.x, first.fun);
         let canon_sol = solve_mip(&held, true, Some(&first.x))?
             .ok_or_else(|| fail("no placement at the time optimum"))?;
-        let ints = canon_sol.x;
-        fixed.fix_integers(&ints);
+        fixed.fix_integers(&canon_sol.x);
     }
-    let timed = solve_exact(fixed.problem(false), false, None)?
-        .ok_or_else(|| fail("the integer choice has no placement"))?;
-    let face = fixed.optimal_face(&timed);
-    let canon = solve_exact(face.problem(true), false, None)?
-        .ok_or_else(|| fail("no placement on the time-optimal face"))?;
-    let xs = exact_vertex(&face, &canon.x).unwrap_or_else(|| {
-        #[cfg(test)]
-        INEXACT.with(|c| c.set(c.get() + 1));
-        canon.x.clone()
-    });
-    let fun = m.time.iter().zip(&xs).map(|(c, v)| c * v).sum();
-    Ok(Some((xs, fun)))
+    canonical_vertex(&fixed).map(Some)
 }
+
+/// Rejections of one batch solve step after which every stage is solved alone.
+const MAX_BATCH_REJECTS: usize = 2;
 
 #[cfg(test)]
 thread_local! {
@@ -2991,6 +3345,103 @@ mod tests {
             .expect("machine")
             .machine;
         (Inventory::from_spec(&spec), m)
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn batched_stage_solve_matches_per_stage_solve() {
+        let cases = [
+            ("llama-3.1-8b", "corsair-1card", 4, 2, 16, 4096),
+            ("gemma-3-1b", "corsair-2card-bridged", 4, 4, 16, 4096),
+            ("qwen3.5-4b", "corsair-1card", 2, 2, 8, 8192),
+            ("llama-3.1-8b", "rtx4060-1", 1, 1, 8, 4096),
+            ("qwen3-30b-a3b", "rtx4090x4", 2, 2, 32, 8192),
+            ("llama-3.1-8b", "h100x8-nvlink", 4, 1, 64, 8192),
+            ("gemma-3-1b", "corsair-1card", 4, 1, 16, 4096),
+        ];
+        for (model_name, machine_name, tp, pp, conc, ctx_len) in cases {
+            let (model, m) = load_case(model_name, machine_name);
+            let cm = CostModel::new(&model, &m, Calib::default());
+            let mut plan = Plan {
+                tp,
+                pp,
+                ..Plan::default()
+            };
+            if machine_name.starts_with("corsair") {
+                plan.weight_format = NumFormat::Mxint8;
+                plan.compute_format = Some(NumFormat::Mxint8);
+            }
+            let state = State {
+                contexts: vec![f64::from(ctx_len); conc],
+                ..State::default()
+            };
+            for mode in [Mode::Hal, Mode::Engine] {
+                let padded = cm.padded(&state).expect("padded");
+                let ctx = PlacementContext::new(&cm, &plan, &padded, mode).expect("ctx");
+                let sizes = plan.stages(cm.model.layers.len() as u32).expect("stages");
+                let types = cm.layer_types();
+                let last = sizes.len() - 1;
+                let mut keys = Vec::new();
+                let mut start = 0;
+                for (s, &n) in sizes.iter().enumerate() {
+                    let slice = &types[start..start + n as usize];
+                    start += n as usize;
+                    let key = StageMilpKey {
+                        types: slice.to_vec(),
+                        has_emb: s == 0,
+                        has_head: s == last,
+                    };
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+                let sizes_u32: Vec<u32> = sizes.clone();
+                let mut start = 0usize;
+                for (sidx, &n) in sizes_u32.iter().enumerate() {
+                    let slice = &types[start..start + n as usize];
+                    start += n as usize;
+                    if !ctx.stage_feasible_precheck(slice, sidx == 0, sidx == last) {
+                        keys.clear();
+                        break;
+                    }
+                }
+                let batch = ctx.solve_stage_milp_batch(&keys).expect("batch");
+                let single: Vec<_> = ctx.solve_stage_milp_sequential(&keys).expect("single");
+                for (k, (b, s)) in batch.iter().zip(&single).enumerate() {
+                    let at = format!(
+                        "{model_name}@{machine_name} tp{tp} pp{pp} {mode:?} stage {k} ({} layers)",
+                        keys[k].types.len()
+                    );
+                    match (b.as_ref(), s.as_ref()) {
+                        (None, None) => {}
+                        (Some(b), Some(s)) => {
+                            assert_eq!(b.layers.len(), s.layers.len(), "{at}: layer count differs");
+                            for (bl, sl) in b.layers.iter().zip(&s.layers) {
+                                for (bf, sf) in bl.iter().zip(sl) {
+                                    assert!(
+                                        bf.len() == sf.len()
+                                            && bf.iter().all(|(k, v)| sf
+                                                .get(k)
+                                                .is_some_and(|w| (v - w).abs() <= 1e-6)),
+                                        "{at}: fractions {bf:?} vs {sf:?}"
+                                    );
+                                }
+                            }
+                            assert_eq!(b.head.is_some(), s.head.is_some(), "{at}: head differs");
+                            assert_eq!(b.emb.is_some(), s.emb.is_some(), "{at}: emb differs");
+                            assert_eq!(b.draft.is_some(), s.draft.is_some(), "{at}: draft differs");
+                            assert!(
+                                (b.obj_us - s.obj_us).abs() <= 1e-7 * b.obj_us.abs().max(1.0),
+                                "{at}: objective {} vs {}",
+                                b.obj_us,
+                                s.obj_us
+                            );
+                        }
+                        _ => panic!("{at}: feasibility differs"),
+                    }
+                }
+            }
+        }
     }
 
     #[test]
