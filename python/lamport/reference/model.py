@@ -1,0 +1,362 @@
+"""Reference model-spec arithmetic, written directly from the HF config (independent of Rust).
+
+Returns per-class parameter counts, active matmul parameters per token and KV elements per token.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from typing import Any
+
+MODEL_TYPE_ALIASES = {
+    "kimi_k2": "deepseek_v3",
+    "llama4_text": "llama4",
+    "gemma4_unified_text": "gemma4_text",
+}
+"""Model types that reuse another architecture unchanged (Kimi-K2 is DeepseekV3ForCausalLM;
+``llama4_text`` is the language model of ``llama4``; Gemma 4 12B's unified text model is
+``gemma4_text``'s)."""
+
+
+GEMMA = ("gemma2", "gemma3_text", "gemma4_text")
+"""Gemma: sandwich norms (four hidden-size norms per layer) and tied embeddings by default."""
+
+QWEN3_HYBRID = ("qwen3_next", "qwen3_5_text", "qwen3_5_moe_text")
+"""Gated DeltaNet + gated full-attention hybrid architectures (Qwen3-Next and Qwen3.5)."""
+
+TIED_BY_DEFAULT = ("qwen2", "qwen3", *GEMMA)
+
+NEMOTRON_H = "nemotron_h"
+"""Mamba-2 / GQA / relu² MLP hybrid: one mixer per layer behind one norm, as
+``hybrid_override_pattern`` spells it (``M`` Mamba-2, ``*`` attention, ``-`` MLP)."""
+
+
+def text_config(c: dict[str, Any]) -> dict[str, Any]:
+    """The language model's config: the ``text_config`` of multimodal Llama 4, Gemma 3 and
+    Qwen3.5 checkpoints, else the config itself."""
+    inner = {
+        "llama4": "llama4",
+        "gemma3": "gemma3_text",
+        "gemma4": "gemma4_text",
+        "gemma4_unified": "gemma4_text",
+        "qwen3_5": "qwen3_5_text",
+        "qwen3_5_moe": "qwen3_5_moe_text",
+    }.get(c.get("model_type", ""))
+    if inner is None:
+        return c
+    t = dict(c["text_config"])
+    t["model_type"] = inner
+    if "tie_word_embeddings" in c:
+        t.setdefault("tie_word_embeddings", c["tie_word_embeddings"])
+    elif inner == "llama4":
+        t.setdefault("tie_word_embeddings", False)
+    return t
+
+
+def vision(c: dict[str, Any]) -> tuple[int, int, float] | None:
+    """Gemma 3's SigLIP vision tower and projector, tensor by tensor from the checkpoint layout:
+    ``(matmul elements, other elements, FLOPs per image)``; ``None`` without a vision tower."""
+    if c.get("model_type") != "gemma3":
+        return None
+    v, h = c["vision_config"], c["text_config"]["hidden_size"]
+    d, inter, n = v["hidden_size"], v["intermediate_size"], v["num_hidden_layers"]
+    p, ch = v["patch_size"], v.get("num_channels", 3)
+    patches = (v["image_size"] // p) ** 2
+    layer_mm = {"q_proj": d * d, "k_proj": d * d, "v_proj": d * d, "out_proj": d * d,
+                "fc1": d * inter, "fc2": inter * d}  # fmt: skip
+    layer_vec = {"layer_norm1": 2 * d, "layer_norm2": 2 * d,
+                 "q_proj.bias": d, "k_proj.bias": d, "v_proj.bias": d, "out_proj.bias": d,
+                 "fc1.bias": inter, "fc2.bias": d}  # fmt: skip
+    other = {"patch_embedding": d * ch * p * p + d, "position_embedding": patches * d,
+             "post_layernorm": 2 * d, "mm_input_projection_weight": d * h,
+             "mm_soft_emb_norm": d}  # fmt: skip
+    matmul = n * sum(layer_mm.values())
+    rest = n * sum(layer_vec.values()) + sum(other.values())
+    # Conv over every patch; per layer the matmuls over every patch and full attention
+    # (scores and weighted sum, 2*T*T*d each); then the projection of the pooled tokens.
+    flops = (2 * patches * d * ch * p * p
+             + n * (2 * patches * sum(layer_mm.values()) + 4 * patches * patches * d)
+             + 2 * c["mm_tokens_per_image"] * d * h)  # fmt: skip
+    return matmul, rest, float(flops)
+
+
+_GEMMA4_REFUSED = ("hidden_size_per_layer_input", "num_kv_shared_layers", "use_double_wide_mlp")
+
+
+def layer_config(c: dict[str, Any], mt: str, i: int) -> dict[str, Any]:
+    """Decoder layer ``i``'s attention config. Gemma 4's full-attention layers use
+    ``global_head_dim`` and, with ``attention_k_eq_v`` (default on), ``num_global_key_value_heads``
+    (HF's ``Gemma4TextConfig.per_layer_config``). The checkpoint then has no value projection;
+    vLLM loads the key weights into both halves of its fused QKV and caches K and V, so the layer
+    is costed as ordinary GQA. Options no supported checkpoint uses are refused."""
+    if mt != "gemma4_text":
+        return c
+    for key in _GEMMA4_REFUSED:
+        if c.get(key):
+            raise ValueError(f"{key}: not modelled (no supported Gemma 4 checkpoint uses it)")
+    types = c.get("layer_types")
+    if types is None or len(types) != c["num_hidden_layers"]:
+        raise ValueError("layer_types: Gemma 4 lists each layer's attention")
+    if types[i] != "full_attention":
+        return c
+    out = dict(c, head_dim=c.get("global_head_dim") or 512)
+    if c.get("attention_k_eq_v", True) and c.get("num_global_key_value_heads"):
+        out["num_key_value_heads"] = c["num_global_key_value_heads"]
+    return out
+
+
+def is_linear(c: dict[str, Any], mt: str, i: int) -> bool:
+    """Qwen3-Next / Qwen3.5: decoder layer ``i`` is Gated DeltaNet (linear attention), not full."""
+    if mt not in QWEN3_HYBRID:
+        return False
+    if c.get("layer_types") is not None:
+        return bool(c["layer_types"][i] == "linear_attention")
+    return bool((i + 1) % c["full_attention_interval"] != 0)
+
+
+def gdn_state(c: dict[str, Any]) -> tuple[int, int]:
+    """Gated DeltaNet state per request per layer, elements: (SSM state, convolution state)."""
+    conv = 2 * c["linear_num_key_heads"] * c["linear_key_head_dim"] + (
+        c["linear_num_value_heads"] * c["linear_value_head_dim"]
+    )
+    ssm = c["linear_num_value_heads"] * c["linear_key_head_dim"] * c["linear_value_head_dim"]
+    return ssm, conv * (c["linear_conv_kernel_dim"] - 1)
+
+
+def nemotron_h_pattern(c: dict[str, Any]) -> str:
+    """Nemotron-H layer kinds, one character per layer; unmodelled options are refused."""
+    pattern = c.get("hybrid_override_pattern")
+    if pattern is None:
+        raise ValueError("hybrid_override_pattern: missing")
+    if len(pattern) != c["num_hidden_layers"]:
+        raise ValueError(
+            f"hybrid_override_pattern: {len(pattern)} characters for "
+            f"{c['num_hidden_layers']} layers"
+        )
+    bad = sorted(set(pattern) - set("M*-E"))
+    if bad:
+        raise ValueError(f"hybrid_override_pattern: {bad} not supported (M, *, -, E only)")
+    if "E" in pattern:  # MoE layers (Nemotron 3 Nano): one routing group, unbiased experts
+        for key in ("n_group", "topk_group"):
+            if c.get(key, 1) != 1:
+                raise ValueError(f"{key}: grouped expert routing is not modelled (only 1)")
+        if c.get("mlp_bias"):
+            raise ValueError("mlp_bias: biased MoE experts are not modelled")
+        if c["num_experts_per_tok"] > c["n_routed_experts"]:
+            raise ValueError("num_experts_per_tok: more than n_routed_experts")
+    if c.get("mamba_proj_bias"):
+        raise ValueError("mamba_proj_bias: biased Mamba projections are not modelled")
+    if c.get("use_bias"):
+        raise ValueError("use_bias: biased projections are not modelled")
+    act = c.get("mlp_hidden_act", "relu2")
+    if act != "relu2":
+        raise ValueError(f"mlp_hidden_act: {act!r} not supported (only relu2)")
+    if c["mamba_num_heads"] % c["n_groups"]:
+        raise ValueError("n_groups: mamba heads are not a multiple of the groups")
+    return str(pattern)
+
+
+def _mamba2_conv_channels(c: dict[str, Any]) -> int:
+    """Mamba-2 depthwise-conv channels: x (heads * head_dim) plus B and C (groups * state)."""
+    return int(c["mamba_num_heads"] * c["mamba_head_dim"] + 2 * c["n_groups"] * c["ssm_state_size"])
+
+
+def mamba2_state(c: dict[str, Any]) -> tuple[int, int]:
+    """Mamba-2 state per request per layer, elements: (SSM state, convolution state)."""
+    ssm = c["mamba_num_heads"] * c["mamba_head_dim"] * c["ssm_state_size"]
+    return ssm, _mamba2_conv_channels(c) * (c["conv_kernel"] - 1)
+
+
+def _mamba2(c: dict[str, Any]) -> tuple[Counter[str], int, int]:
+    """Mamba-2 mixer: in_proj (z, x, B, C, dt), conv1d, A_log, D, dt_bias, gated norm, out_proj."""
+    h = c["hidden_size"]
+    nh = c["mamba_num_heads"]
+    inner = nh * c["mamba_head_dim"]
+    gn = c["n_groups"] * c["ssm_state_size"]
+    conv = _mamba2_conv_channels(c)
+    p: Counter[str] = Counter()
+    p["attn_qkv"] += h * (2 * inner + 2 * gn + nh)
+    p["norm"] += conv * c["conv_kernel"] + (conv if c.get("use_conv_bias", True) else 0)
+    p["norm"] += 3 * nh + inner
+    p["attn_out"] += inner * h
+    return p, 0, p["attn_qkv"] + p["attn_out"]
+
+
+def _attention(c: dict[str, Any], mt: str, linear: bool = False) -> tuple[Counter[str], int, int]:
+    """(params per layer by class, KV elements per token, attention matmul params) for one layer."""
+    h = c["hidden_size"]
+    p: Counter[str] = Counter()
+    if linear:  # Gated DeltaNet: in_proj_qkvz, in_proj_ba, conv1d, A_log, dt_bias, norm, out_proj
+        kh, vh = c["linear_num_key_heads"], c["linear_num_value_heads"]
+        kd, vd = c["linear_key_head_dim"], c["linear_value_head_dim"]
+        p["attn_qkv"] += h * (2 * kh * kd + 2 * vh * vd) + h * 2 * vh
+        p["norm"] += (2 * kh * kd + vh * vd) * c["linear_conv_kernel_dim"] + 2 * vh + vd
+        p["attn_out"] += vh * vd * h
+        return p, 0, p["attn_qkv"] + p["attn_out"]
+    if mt.startswith("deepseek") or mt == "glm4_moe_lite":
+        nh = c["num_attention_heads"]
+        nope, rope, v = c["qk_nope_head_dim"], c["qk_rope_head_dim"], c["v_head_dim"]
+        kvl = c["kv_lora_rank"]
+        if c.get("q_lora_rank"):
+            r = c["q_lora_rank"]
+            p["attn_qkv"] += h * r + r * nh * (nope + rope)
+            p["norm"] += r
+        else:
+            p["attn_qkv"] += h * nh * (nope + rope)
+        p["attn_qkv"] += h * (kvl + rope) + kvl * nh * (nope + v)
+        p["norm"] += kvl
+        p["attn_out"] += nh * v * h
+        kv = kvl + rope
+        if c["model_type"] == "deepseek_v32":  # DSA indexer: wq_b, wk, weights_proj; k_norm
+            ih, idim = c["index_n_heads"], c["index_head_dim"]
+            p["attn_qkv"] += c["q_lora_rank"] * ih * idim + h * idim + h * ih
+            p["norm"] += 2 * idim
+            kv += idim
+    else:
+        nh = c["num_attention_heads"]
+        nkv = c.get("num_key_value_heads") or nh
+        d = c.get("head_dim") or h // nh
+        gated = mt in QWEN3_HYBRID and c.get("attn_output_gate", True)
+        gq = 2 * nh if gated else nh  # gated attention: the query projection carries a gate
+        p["attn_qkv"] += h * (gq + 2 * nkv) * d
+        p["attn_out"] += nh * d * h
+        bias = c.get("attention_bias", False)
+        if mt == "qwen2" or bias:
+            p["attn_qkv"] += (nh + 2 * nkv) * d
+        if bias and mt not in ("qwen2", "glm4_moe"):
+            p["attn_out"] += h
+        if mt in ("qwen3", "qwen3_moe", "gemma3_text", "gemma4_text", *QWEN3_HYBRID) or (
+            mt == "glm4_moe" and c.get("use_qk_norm", False)
+        ):
+            p["norm"] += 2 * d
+        if mt == "gpt_oss":
+            p["norm"] += nh  # attention sinks, one logit per head
+        kv = 2 * nkv * d  # Llama 4's QK norm is a weightless L2 norm
+    mm = p["attn_qkv"] + p["attn_out"]
+    return p, kv, mm
+
+
+def _is_moe(c: dict[str, Any], mt: str, i: int) -> bool:
+    if mt in ("mixtral", "gpt_oss", "gemma4_text"):  # Gemma 4: per checkpoint, every layer
+        return mt != "gemma4_text" or bool(c.get("enable_moe_block"))
+    if mt == "llama4":
+        if c.get("moe_layers") is not None:
+            return i in c["moe_layers"]
+        return (i + 1) % (c.get("interleave_moe_layer_step") or 1) == 0
+    if mt in ("qwen3_moe", "qwen3_next", "qwen3_5_moe_text"):
+        step = c.get("decoder_sparse_step") or 1
+        return i not in (c.get("mlp_only_layers") or []) and (i + 1) % step == 0
+    if mt.startswith("deepseek") or mt in ("glm4_moe", "glm4_moe_lite"):
+        first_dense = c.get("first_k_dense_replace") or 0
+        return i >= first_dense and i % (c.get("moe_layer_freq") or 1) == 0
+    return False
+
+
+def _ffn(c: dict[str, Any], mt: str, moe: bool) -> tuple[Counter[str], int]:
+    """(params per layer by class, active matmul params per token) for one layer."""
+    h = c["hidden_size"]
+    p: Counter[str] = Counter()
+    if not moe:
+        i = c["intermediate_size_mlp"] if mt == "llama4" else c["intermediate_size"]
+        mats = 2 if mt == NEMOTRON_H else 3  # Nemotron-H relu²: up and down only
+        p["mlp"] += mats * h * i
+        if c.get("mlp_bias"):
+            p["mlp"] += (mats - 1) * i + h
+        return p, p["mlp"]
+    if mt in ("mixtral", "gpt_oss"):
+        e, ie, shared = c["num_local_experts"], c["intermediate_size"], 0
+    elif mt == "llama4":  # one shared expert, as wide as a routed one
+        e, ie = c["num_local_experts"], c["intermediate_size"]
+        shared = ie
+    elif mt in ("qwen3_moe", "qwen3_next", "qwen3_5_moe_text"):
+        e, ie = c["num_experts"], c["moe_intermediate_size"]
+        shared = c.get("shared_expert_intermediate_size") or 0
+    elif mt == "gemma4_text":  # the dense MLP runs on every token beside the experts
+        e, ie, shared = c["num_experts"], c["moe_intermediate_size"], c["intermediate_size"]
+    elif mt == NEMOTRON_H:  # shared experts have their own width
+        e, ie = c["n_routed_experts"], c["moe_intermediate_size"]
+        n_shared = c.get("n_shared_experts") or 0
+        shared = n_shared * c["moe_shared_expert_intermediate_size"] if n_shared else 0
+    else:
+        e, ie = c["n_routed_experts"], c["moe_intermediate_size"]
+        shared = (c.get("n_shared_experts") or 0) * ie
+    k = c["top_k_experts"] if mt == "gemma4_text" else c["num_experts_per_tok"]
+    if mt == "gemma4_text":  # router input and per-expert scales, three branch norms
+        p["norm"] += 4 * h + e
+    shared_gate = h if mt in ("qwen3_next", "qwen3_5_moe_text") and shared else 0
+    expert_bias = (2 * ie + h) if mt == "gpt_oss" else 0  # gate/up and down biases
+    mats = 2 if mt == NEMOTRON_H else 3  # Nemotron-H relu² experts: up and down only
+    p["expert"] += e * (mats * h * ie + expert_bias)
+    p["shared_expert"] += mats * h * shared
+    # Nemotron-H keeps its router bias as a buffer, not a parameter: not counted.
+    router_bias = mt != NEMOTRON_H and (
+        c.get("topk_method") == "noaux_tc" or mt in ("gpt_oss", "glm4_moe", "glm4_moe_lite")
+    )
+    p["router"] += h * e + (e if router_bias else 0) + shared_gate
+    active = k * (mats * h * ie + expert_bias) + mats * h * shared + h * e + shared_gate
+    return p, active
+
+
+def mtp_layers(c: dict[str, Any], mt: str) -> int:
+    """MTP layers: ``mtp_num_hidden_layers`` (Qwen3.5) or ``num_nextn_predict_layers``; Qwen3-Next
+    ships one without the field (vLLM's default)."""
+    n = c.get("mtp_num_hidden_layers")
+    if n is None:
+        n = c.get("num_nextn_predict_layers")
+    return int(n) if n is not None else (1 if mt == "qwen3_next" else 0)
+
+
+def summary(c: dict[str, Any]) -> dict[str, Any]:
+    """Parameter and KV summary in the same shape as the Rust ``Summary``."""
+    raw, c = c, text_config(c)
+    mt = MODEL_TYPE_ALIASES.get(c["model_type"], c["model_type"])
+    h, v, n = c["hidden_size"], c["vocab_size"], c["num_hidden_layers"]
+    tied = c.get("tie_word_embeddings", mt in TIED_BY_DEFAULT)
+    total: Counter[str] = Counter({"embedding": v * h, "norm": h})
+    if not tied:
+        total["lm_head"] += v * h
+    active, kv, ssm, conv = v * h, 0, 0, 0
+    pattern = nemotron_h_pattern(c) if mt == NEMOTRON_H else None
+    for i in range(n):
+        if pattern is not None:  # one mixer (or MLP) per layer, one norm
+            kind = pattern[i]
+            if kind == "M":
+                lp, lkv, la = _mamba2(c)
+                s, cv = mamba2_state(c)
+                ssm, conv = ssm + s, conv + cv
+            elif kind == "*":
+                lp, lkv, la = _attention(c, mt)
+            else:
+                lp, la = _ffn(c, mt, kind == "E")
+                lkv = 0
+            total += lp + Counter({"norm": h})
+            active += la
+            kv += lkv
+            continue
+        linear = is_linear(c, mt, i)
+        ap, kvl, amm = _attention(layer_config(c, mt, i), mt, linear)
+        fp, fa = _ffn(c, mt, _is_moe(c, mt, i))
+        total += ap + fp + Counter({"norm": (4 if mt in GEMMA else 2) * h})
+        active += amm + fa
+        kv += kvl
+        if linear:
+            s, cv = gdn_state(c)
+            ssm, conv = ssm + s, conv + cv
+    mtp = 0
+    mtp_moe = mt != "qwen3_5_text"
+    for _ in range(mtp_layers(c, mt)):
+        ap, _, _ = _attention(c, mt)
+        fp, _ = _ffn(c, mt, mtp_moe)
+        mtp += sum(ap.values()) + sum(fp.values()) + 5 * h + 2 * h * h
+    v = vision(raw)
+    return {
+        "total_params": sum(total.values()),
+        "mtp_params": mtp,
+        "params_by_class": {k: val for k, val in total.items() if val},
+        "active_matmul_params": active,
+        "kv_elements_per_token": kv,
+        "ssm_state_elements": ssm,
+        "conv_state_elements": conv,
+        "layers": n,
+        "vision_params": 0 if v is None else v[0] + v[1],
+    }

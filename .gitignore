@@ -1,0 +1,22 @@
+/target/
+.venv/
+__pycache__/
+*.pyc
+*.pyd
+*.pdb
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+/dist/
+*.egg-info/
+build/
+results/
+*.log
+
+# Downloaded datasets (see data/traces/MANIFEST.md and the fetch script)
+/data/**
+!/data/traces/
+!/data/traces/MANIFEST.md
+# Downloaded by experiments/public_calibration/fetch_inferencemax.py; not redistributed
+calibrations/public/corpus/inferencemax.yaml

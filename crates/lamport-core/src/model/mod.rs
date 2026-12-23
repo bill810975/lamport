@@ -1,0 +1,860 @@
+//! Model specs: a transformer described as layer groups of tensor classes (`architecture.md` §4.1).
+//!
+//! A spec is built from a Hugging Face `config.json` by an adapter chosen from `model_type`
+//! ([`hf`]). It holds structure only — parameter counts, KV elements and FLOPs per token — and no
+//! number formats: bytes are decided by the plan (weights and KV formats are plan variables).
+//!
+//! Every count here is exact integer arithmetic; the tests check totals against the checkpoint
+//! sizes published in each model's `model.safetensors.index.json`.
+
+pub mod facts;
+pub mod hf;
+pub mod sharding;
+
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// What a group of weights is, for placement and sharding.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TensorClass {
+    /// Token embedding table (a lookup, not a matmul).
+    Embedding,
+    /// Output projection to the vocabulary.
+    LmHead,
+    /// Query/key/value projections, including MLA down/up projections.
+    AttnQkv,
+    /// Attention output projection.
+    AttnOut,
+    /// Dense feed-forward (gate, up, down).
+    Mlp,
+    /// Routed MoE experts (all experts of the layer).
+    Expert,
+    /// Shared (always-active) MoE experts.
+    SharedExpert,
+    /// MoE router (gate) and its bias.
+    Router,
+    /// Norm weights and other per-channel vectors.
+    Norm,
+    /// MTP-specific projections (e.g. DeepSeek `eh_proj`).
+    MtpProj,
+}
+
+/// Attention variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum Attention {
+    /// Grouped-query attention (MHA and MQA are special cases).
+    Gqa {
+        /// Query heads.
+        heads: u32,
+        /// Key/value heads.
+        kv_heads: u32,
+        /// Head dimension.
+        head_dim: u32,
+        /// Biases on q, k, v.
+        qkv_bias: bool,
+        /// Bias on the output projection.
+        out_bias: bool,
+        /// Per-head RMSNorm on q and k (Qwen3).
+        qk_norm: bool,
+        /// A learned attention-sink logit per head (gpt-oss).
+        #[serde(default)]
+        sinks: bool,
+        /// Gated attention output (Qwen3-Next): the query projection also produces a sigmoid
+        /// gate per query channel, doubling its width.
+        #[serde(default)]
+        gate: bool,
+    },
+    /// Gated DeltaNet linear attention (Qwen3-Next): no KV cache; each request keeps a fixed-size
+    /// recurrent state (`value_heads × key_head_dim × value_head_dim`) and a short-convolution
+    /// state, read and written every step whatever the context.
+    GatedDeltaNet {
+        /// Query/key heads (`linear_num_key_heads`).
+        key_heads: u32,
+        /// Value heads (`linear_num_value_heads`).
+        value_heads: u32,
+        /// Query/key head dimension.
+        key_head_dim: u32,
+        /// Value head dimension.
+        value_head_dim: u32,
+        /// Causal convolution kernel width (`linear_conv_kernel_dim`).
+        conv_kernel: u32,
+    },
+    /// Mamba-2 selective state-space mixer (Nemotron-H): no KV cache; each request keeps a
+    /// fixed-size SSM state (`heads × head_dim × state`) and a short-convolution state over
+    /// `x`, `B` and `C`, read and written every step whatever the context.
+    Mamba2 {
+        /// SSM heads (`mamba_num_heads`).
+        heads: u32,
+        /// Head dimension (`mamba_head_dim`); `heads × head_dim` is the inner width.
+        head_dim: u32,
+        /// B/C groups (`n_groups`).
+        groups: u32,
+        /// SSM state size per head channel (`ssm_state_size`).
+        state: u32,
+        /// Causal convolution kernel width (`conv_kernel`).
+        conv_kernel: u32,
+        /// The convolution has a bias (`use_conv_bias`).
+        conv_bias: bool,
+    },
+    /// No token mixer: the layer is an MLP-only block of a hybrid (Nemotron-H `-`).
+    None,
+    /// Multi-head latent attention (DeepSeek-V2/V3).
+    Mla {
+        /// Heads.
+        heads: u32,
+        /// Query low-rank dimension; `None` means a full query projection.
+        q_lora_rank: Option<u32>,
+        /// Latent KV dimension (the cached part, with the rope key).
+        kv_lora_rank: u32,
+        /// Non-rotary query/key dimension per head.
+        qk_nope_head_dim: u32,
+        /// Rotary query/key dimension per head (shared across heads for the key).
+        qk_rope_head_dim: u32,
+        /// Value dimension per head.
+        v_head_dim: u32,
+        /// Lightning indexer of DeepSeek Sparse Attention (DeepSeek-V3.2): each query attends
+        /// to the `topk` tokens it scores highest, scored over all cached index keys.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        indexer: Option<Indexer>,
+    },
+}
+
+/// The lightning indexer of DeepSeek Sparse Attention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Indexer {
+    /// Indexer heads (`index_n_heads`).
+    pub heads: u32,
+    /// Indexer head dimension; one key of this size is cached per token (`index_head_dim`).
+    pub head_dim: u32,
+    /// Tokens each query attends to (`index_topk`).
+    pub topk: u32,
+}
+
+impl Indexer {
+    /// Parameters per layer: `wq_b` (from the query low rank), `wk`, `weights_proj` (matmuls)
+    /// and `k_norm` (weight and bias).
+    pub fn params(&self, hidden: u64, q_lora_rank: u64) -> (u64, u64) {
+        let (h, d) = (u64::from(self.heads), u64::from(self.head_dim));
+        (q_lora_rank * h * d + hidden * d + hidden * h, 2 * d)
+    }
+
+    /// Scoring FLOPs per query token per cached token: a dot product per head, then the
+    /// weighted sum over heads.
+    pub fn flops_per_context_token(&self) -> u64 {
+        2 * u64::from(self.heads) * (u64::from(self.head_dim) + 1)
+    }
+}
+
+/// Feed-forward variant. Gated (SwiGLU-style: gate, up and down matrices) unless `gated` is
+/// false (Nemotron-H: up and down only, on the dense MLP and on every MoE expert).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum Ffn {
+    /// Dense gated MLP.
+    Dense {
+        /// Intermediate size.
+        intermediate: u32,
+        /// Biases on the three projections.
+        bias: bool,
+        /// Gated (gate, up, down); false = up and down only (Nemotron-H relu²).
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        gated: bool,
+    },
+    /// No feed-forward: the layer is a mixer-only block of a hybrid (Nemotron-H `M`, `*`).
+    None,
+    /// Mixture of experts.
+    Moe {
+        /// Routed experts.
+        experts: u32,
+        /// Experts selected per token.
+        top_k: u32,
+        /// Intermediate size of one routed expert.
+        expert_intermediate: u32,
+        /// Total intermediate size of the shared experts (0 if none).
+        shared_intermediate: u32,
+        /// The router has a per-expert bias vector (DeepSeek-V3 `e_score_correction_bias`).
+        router_bias: bool,
+        /// Each expert has biases on its gate/up and down projections (gpt-oss).
+        #[serde(default)]
+        expert_bias: bool,
+        /// A sigmoid gate (`hidden → 1`) scales the shared expert's output (Qwen3-Next).
+        #[serde(default)]
+        shared_gate: bool,
+        /// Gemma 4: the router scales its input (`hidden`) and each expert's weight
+        /// (`experts`), and three RMSNorms wrap the dense and expert branches (`3 × hidden`).
+        /// Vectors, costed with norms.
+        #[serde(default)]
+        scaled_router: bool,
+        /// Routed and shared experts are gated (gate, up, down); false = up and down only
+        /// (Nemotron-H relu² experts).
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        gated: bool,
+    },
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// What a layer group is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerRole {
+    /// A decoder layer of the main model.
+    Decoder,
+    /// A multi-token-prediction module layer (used for speculative decode).
+    Mtp,
+}
+
+/// Consecutive identical layers `[start, end)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LayerGroup {
+    /// First layer index.
+    pub start: u32,
+    /// One past the last layer index.
+    pub end: u32,
+    /// Decoder or MTP.
+    pub role: LayerRole,
+    /// Attention.
+    pub attention: Attention,
+    /// Feed-forward.
+    pub ffn: Ffn,
+    /// Sliding attention window, tokens: the layer stores and attends to at most the last
+    /// `window` tokens of a request. `None` = full attention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u32>,
+    /// Chunked attention, tokens (Llama 4): a token attends only within its fixed-size chunk
+    /// of positions `[⌊p/chunk⌋·chunk, p]`, so a request at context `c` attends to `c mod chunk`
+    /// cached tokens. Never set together with `window`. `None` = not chunked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk: Option<u32>,
+    /// Gemma's sandwich norms: a post-attention norm and pre- and post-feedforward norms, four
+    /// hidden-size norms per layer instead of two.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extra_norms: bool,
+    /// One hidden-size norm per layer instead of two (Nemotron-H: each layer holds a single
+    /// mixer, Mamba-2, attention or MLP, behind one pre-norm).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single_norm: bool,
+}
+
+/// Where a spec came from (N13 provenance).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelSource {
+    /// `model_type` from the config.
+    pub model_type: String,
+    /// SHA-256 of the config file bytes.
+    pub config_sha256: String,
+}
+
+/// A model, as layer groups.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelSpec {
+    /// Name.
+    pub name: String,
+    /// Hidden size.
+    pub hidden: u32,
+    /// Vocabulary size.
+    pub vocab: u32,
+    /// Input embedding and LM head share one matrix.
+    pub tied_embeddings: bool,
+    /// Layer groups, main decoder first, then MTP layers.
+    pub groups: Vec<LayerGroup>,
+    /// Vision encoder and projector of a vision-language model; `None` for text-only models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<VisionEncoder>,
+    /// Provenance.
+    pub source: ModelSource,
+}
+
+/// Parameter counts per tensor class.
+pub type ParamCounts = BTreeMap<TensorClass, u64>;
+
+/// A ViT vision encoder (SigLIP) and the projector into the language model (Gemma 3). An image
+/// of `image_size²` pixels becomes `(image_size / patch_size)²` patch tokens, which `layers`
+/// pre-norm transformer layers with full (bidirectional) attention process; the projector pools
+/// them to `tokens_per_image` and maps them to the language model's width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct VisionEncoder {
+    /// Encoder layers.
+    pub layers: u32,
+    /// Encoder width.
+    pub hidden: u32,
+    /// Encoder MLP width.
+    pub intermediate: u32,
+    /// Image side, pixels.
+    pub image_size: u32,
+    /// Patch side, pixels.
+    pub patch_size: u32,
+    /// Colour channels.
+    pub channels: u32,
+    /// Tokens per image passed to the language model.
+    pub tokens_per_image: u32,
+}
+
+impl VisionEncoder {
+    /// Patch tokens per image.
+    pub fn patches(&self) -> u64 {
+        u64::from(self.image_size / self.patch_size).pow(2)
+    }
+
+    /// `(matmul weights split by tensor parallelism, everything else)`, elements, for a
+    /// language model of width `lm_hidden`. Per layer: two layer norms (weight and bias),
+    /// q/k/v/o with biases, and a biased MLP; plus the patch convolution (with bias), learned
+    /// position embeddings, the post-layer norm, and the projector (`hidden x lm_hidden` and an
+    /// RMS norm of `hidden`). O(1).
+    pub fn params(&self, lm_hidden: u64) -> (u64, u64) {
+        let (d, i) = (u64::from(self.hidden), u64::from(self.intermediate));
+        let p = u64::from(self.patch_size);
+        let matmul = u64::from(self.layers) * (4 * d * d + 2 * d * i);
+        let per_layer_vectors = 4 * d + 4 * d + i + d; // norms, attention biases, MLP biases
+        let rest = u64::from(self.layers) * per_layer_vectors
+            + d * u64::from(self.channels) * p * p
+            + d
+            + self.patches() * d
+            + 2 * d
+            + d * lm_hidden
+            + d;
+        (matmul, rest)
+    }
+
+    /// FLOPs to encode one image and project it: the patch convolution, `layers` x (matmuls
+    /// over every patch + full attention `4·T²·d`), and the projection of `tokens_per_image`
+    /// tokens. O(1).
+    #[allow(clippy::cast_precision_loss)]
+    pub fn flops_per_image(&self, lm_hidden: u64) -> f64 {
+        let t = self.patches() as f64;
+        let (d, i) = (f64::from(self.hidden), f64::from(self.intermediate));
+        let p = f64::from(self.patch_size);
+        let conv = 2.0 * t * d * f64::from(self.channels) * p * p;
+        let per_layer = 2.0 * t * (4.0 * d * d + 2.0 * d * i) + 4.0 * t * t * d;
+        let proj = 2.0 * f64::from(self.tokens_per_image) * d * lm_hidden as f64;
+        conv + f64::from(self.layers) * per_layer + proj
+    }
+}
+
+fn add(counts: &mut ParamCounts, class: TensorClass, n: u64) {
+    if n > 0 {
+        *counts.entry(class).or_insert(0) += n;
+    }
+}
+
+impl Attention {
+    /// Weight parameters of one layer's attention, per class. O(1).
+    pub fn params(&self, hidden: u64, out: &mut ParamCounts) {
+        match *self {
+            Attention::Gqa {
+                heads,
+                kv_heads,
+                head_dim,
+                qkv_bias,
+                out_bias,
+                qk_norm,
+                sinks,
+                gate,
+            } => {
+                let (q, kv, d) = (u64::from(heads), u64::from(kv_heads), u64::from(head_dim));
+                if sinks {
+                    add(out, TensorClass::Norm, q);
+                }
+                let gq = if gate { 2 * q } else { q };
+                add(out, TensorClass::AttnQkv, hidden * (gq + 2 * kv) * d);
+                add(out, TensorClass::AttnOut, q * d * hidden);
+                if qkv_bias {
+                    add(out, TensorClass::AttnQkv, (q + 2 * kv) * d);
+                }
+                if out_bias {
+                    add(out, TensorClass::AttnOut, hidden);
+                }
+                if qk_norm {
+                    add(out, TensorClass::Norm, 2 * d);
+                }
+            }
+            Attention::Mla {
+                heads,
+                q_lora_rank,
+                kv_lora_rank,
+                qk_nope_head_dim,
+                qk_rope_head_dim,
+                v_head_dim,
+                indexer,
+            } => {
+                let h = u64::from(heads);
+                let (nope, rope, v) = (
+                    u64::from(qk_nope_head_dim),
+                    u64::from(qk_rope_head_dim),
+                    u64::from(v_head_dim),
+                );
+                let kvl = u64::from(kv_lora_rank);
+                if let Some(ix) = indexer {
+                    let (mm, norm) = ix.params(hidden, u64::from(q_lora_rank.unwrap_or(0)));
+                    add(out, TensorClass::AttnQkv, mm);
+                    add(out, TensorClass::Norm, norm);
+                }
+                let q_full = h * (nope + rope);
+                match q_lora_rank {
+                    Some(r) => {
+                        let r = u64::from(r);
+                        add(out, TensorClass::AttnQkv, hidden * r + r * q_full);
+                        add(out, TensorClass::Norm, r);
+                    }
+                    None => add(out, TensorClass::AttnQkv, hidden * q_full),
+                }
+                add(
+                    out,
+                    TensorClass::AttnQkv,
+                    hidden * (kvl + rope) + kvl * h * (nope + v),
+                );
+                add(out, TensorClass::Norm, kvl);
+                add(out, TensorClass::AttnOut, h * v * hidden);
+            }
+            Attention::GatedDeltaNet {
+                key_heads,
+                value_heads,
+                key_head_dim,
+                value_head_dim,
+                conv_kernel,
+            } => {
+                let (kh, vh) = (u64::from(key_heads), u64::from(value_heads));
+                let (kd, vd) = (u64::from(key_head_dim), u64::from(value_head_dim));
+                // in_proj_qkvz (q, k, v and the output gate z) and in_proj_ba (beta, alpha).
+                add(
+                    out,
+                    TensorClass::AttnQkv,
+                    hidden * (2 * kh * kd + 2 * vh * vd) + hidden * 2 * vh,
+                );
+                // Depthwise conv1d over q, k, v; A_log and dt_bias per value head; the gated
+                // output norm over one head.
+                add(
+                    out,
+                    TensorClass::Norm,
+                    self.conv_channels() * u64::from(conv_kernel) + 2 * vh + vd,
+                );
+                add(out, TensorClass::AttnOut, vh * vd * hidden);
+            }
+            Attention::Mamba2 { .. } => self.mamba2_params(hidden, out),
+            Attention::None => {}
+        }
+    }
+
+    /// Weight parameters of one Mamba-2 mixer (nothing for the other kinds).
+    fn mamba2_params(&self, hidden: u64, out: &mut ParamCounts) {
+        let Attention::Mamba2 {
+            heads,
+            head_dim,
+            groups,
+            state,
+            conv_kernel,
+            conv_bias,
+        } = *self
+        else {
+            return;
+        };
+        let nh = u64::from(heads);
+        let inner = nh * u64::from(head_dim);
+        let gn = u64::from(groups) * u64::from(state);
+        // in_proj: z (gate), x, B, C and dt.
+        add(
+            out,
+            TensorClass::AttnQkv,
+            hidden * (2 * inner + 2 * gn + nh),
+        );
+        // Depthwise conv1d over x, B, C (with bias); A_log, D and dt_bias per head; the gated
+        // RMSNorm over the inner width.
+        let conv_ch = self.conv_channels();
+        add(
+            out,
+            TensorClass::Norm,
+            conv_ch * u64::from(conv_kernel) + if conv_bias { conv_ch } else { 0 } + 3 * nh + inner,
+        );
+        add(out, TensorClass::AttnOut, inner * hidden);
+    }
+
+    /// Channels of a Gated DeltaNet layer's short convolution (q, k and v); 0 otherwise.
+    pub fn conv_channels(&self) -> u64 {
+        match *self {
+            Attention::GatedDeltaNet {
+                key_heads,
+                value_heads,
+                key_head_dim,
+                value_head_dim,
+                ..
+            } => {
+                2 * u64::from(key_heads) * u64::from(key_head_dim)
+                    + u64::from(value_heads) * u64::from(value_head_dim)
+            }
+            Attention::Mamba2 {
+                heads,
+                head_dim,
+                groups,
+                state,
+                ..
+            } => u64::from(heads) * u64::from(head_dim) + 2 * u64::from(groups) * u64::from(state),
+            _ => 0,
+        }
+    }
+
+    /// Recurrent state one request keeps in this layer, in elements: `(ssm, conv)`. The SSM
+    /// state is `value_heads × key_head_dim × value_head_dim`; the convolution state the last
+    /// `conv_kernel − 1` inputs of each channel. `(0, 0)` for attention with a KV cache.
+    pub fn state_elements(&self) -> (u64, u64) {
+        match *self {
+            Attention::GatedDeltaNet {
+                value_heads,
+                key_head_dim,
+                value_head_dim,
+                conv_kernel,
+                ..
+            } => (
+                u64::from(value_heads) * u64::from(key_head_dim) * u64::from(value_head_dim),
+                self.conv_channels() * u64::from(conv_kernel.saturating_sub(1)),
+            ),
+            Attention::Mamba2 {
+                heads,
+                head_dim,
+                state,
+                conv_kernel,
+                ..
+            } => (
+                u64::from(heads) * u64::from(head_dim) * u64::from(state),
+                self.conv_channels() * u64::from(conv_kernel.saturating_sub(1)),
+            ),
+            _ => (0, 0),
+        }
+    }
+
+    /// Recurrent FLOPs per token (Gated DeltaNet): per state element, decay (1), the delta
+    /// rule's `Sᵀk` read-out (2) and rank-1 update (2), and the output `Sᵀq` (2); plus the
+    /// depthwise convolution (`2 · channels · kernel`). Prefill is costed the same per token
+    /// (the chunked parallel form's intra-chunk terms are not modelled). 0 for attention.
+    pub fn state_flops_per_token(&self) -> u64 {
+        match *self {
+            Attention::GatedDeltaNet { conv_kernel, .. } => {
+                7 * self.state_elements().0 + 2 * self.conv_channels() * u64::from(conv_kernel)
+            }
+            // Mamba-2 recurrent step: per state element, decay (1), the `dt·B·x` update (2) and
+            // the `C` read-out (2); plus the depthwise convolution. As for Gated DeltaNet, the
+            // chunked-scan (SSD) prefill's intra-chunk terms are not modelled.
+            Attention::Mamba2 { conv_kernel, .. } => {
+                5 * self.state_elements().0 + 2 * self.conv_channels() * u64::from(conv_kernel)
+            }
+            _ => 0,
+        }
+    }
+
+    /// KV-cache elements stored per token for one layer (MLA caches the latent plus the rope key).
+    pub fn kv_elements_per_token(&self) -> u64 {
+        match *self {
+            Attention::Gqa {
+                kv_heads, head_dim, ..
+            } => 2 * u64::from(kv_heads) * u64::from(head_dim),
+            Attention::Mla {
+                kv_lora_rank,
+                qk_rope_head_dim,
+                indexer,
+                ..
+            } => {
+                u64::from(kv_lora_rank)
+                    + u64::from(qk_rope_head_dim)
+                    + indexer.map_or(0, |ix| u64::from(ix.head_dim))
+            }
+            Attention::GatedDeltaNet { .. } | Attention::Mamba2 { .. } | Attention::None => 0,
+        }
+    }
+
+    /// Attention FLOPs (QKᵀ and PV) per query token per context token, for one layer.
+    ///
+    /// Decode uses the weight-absorbed form for MLA (attention runs in the latent space, as vLLM
+    /// and SGLang do); prefill uses the expanded form.
+    pub fn flops_per_context_token(&self, mode: AttnMode) -> u64 {
+        match *self {
+            Attention::Gqa {
+                heads, head_dim, ..
+            } => 4 * u64::from(heads) * u64::from(head_dim),
+            Attention::Mla {
+                heads,
+                kv_lora_rank,
+                qk_nope_head_dim,
+                qk_rope_head_dim,
+                v_head_dim,
+                ..
+            } => {
+                let h = u64::from(heads);
+                match mode {
+                    AttnMode::Decode => {
+                        2 * h * (2 * u64::from(kv_lora_rank) + u64::from(qk_rope_head_dim))
+                    }
+                    AttnMode::Prefill => {
+                        2 * h
+                            * (u64::from(qk_nope_head_dim)
+                                + u64::from(qk_rope_head_dim)
+                                + u64::from(v_head_dim))
+                    }
+                }
+            }
+            Attention::GatedDeltaNet { .. } | Attention::Mamba2 { .. } | Attention::None => 0,
+        }
+    }
+}
+
+/// Which attention formulation is being costed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AttnMode {
+    /// Token-by-token decode.
+    Decode,
+    /// Prompt processing.
+    Prefill,
+}
+
+impl Ffn {
+    /// Weight parameters of one layer's feed-forward, per class. O(1).
+    pub fn params(&self, hidden: u64, out: &mut ParamCounts) {
+        match *self {
+            Ffn::Dense {
+                intermediate,
+                bias,
+                gated,
+            } => {
+                let i = u64::from(intermediate);
+                let mats = if gated { 3 } else { 2 };
+                add(out, TensorClass::Mlp, mats * hidden * i);
+                if bias {
+                    add(out, TensorClass::Mlp, (mats - 1) * i + hidden);
+                }
+            }
+            Ffn::None => {}
+            Ffn::Moe {
+                experts,
+                expert_intermediate,
+                shared_intermediate,
+                router_bias,
+                expert_bias,
+                shared_gate,
+                scaled_router,
+                gated,
+                ..
+            } => {
+                let e = u64::from(experts);
+                let i = u64::from(expert_intermediate);
+                let mats = if gated { 3 } else { 2 };
+                let bias = if expert_bias {
+                    (mats - 1) * i + hidden
+                } else {
+                    0
+                };
+                if scaled_router {
+                    add(out, TensorClass::Norm, 4 * hidden + e);
+                }
+                add(out, TensorClass::Expert, e * (mats * hidden * i + bias));
+                add(
+                    out,
+                    TensorClass::SharedExpert,
+                    mats * hidden * u64::from(shared_intermediate),
+                );
+                add(
+                    out,
+                    TensorClass::Router,
+                    hidden * e
+                        + if router_bias { e } else { 0 }
+                        + if shared_gate { hidden } else { 0 },
+                );
+            }
+        }
+    }
+
+    /// Parameters one token multiplies against (routed experts counted `top_k` times, with their
+    /// biases, as the cost model charges them). O(1).
+    pub fn active_params(&self, hidden: u64) -> u64 {
+        match *self {
+            Ffn::Dense { .. } | Ffn::None => {
+                let mut c = ParamCounts::new();
+                self.params(hidden, &mut c);
+                c.values().sum()
+            }
+            Ffn::Moe {
+                experts,
+                top_k,
+                shared_intermediate,
+                shared_gate,
+                gated,
+                ..
+            } => {
+                let mats = if gated { 3 } else { 2 };
+                u64::from(top_k) * self.params_per_expert(hidden)
+                    + mats * hidden * u64::from(shared_intermediate)
+                    + hidden * u64::from(experts)
+                    + if shared_gate { hidden } else { 0 }
+            }
+        }
+    }
+
+    /// Parameters of one routed expert (0 for a dense FFN).
+    pub fn params_per_expert(&self, hidden: u64) -> u64 {
+        match *self {
+            Ffn::Dense { .. } | Ffn::None => 0,
+            Ffn::Moe {
+                expert_intermediate,
+                expert_bias,
+                gated,
+                ..
+            } => {
+                let i = u64::from(expert_intermediate);
+                let mats = if gated { 3 } else { 2 };
+                mats * hidden * i
+                    + if expert_bias {
+                        (mats - 1) * i + hidden
+                    } else {
+                        0
+                    }
+            }
+        }
+    }
+}
+
+impl LayerGroup {
+    /// Layers in the group.
+    pub fn len(&self) -> u32 {
+        self.end - self.start
+    }
+
+    /// True if the group has no layers.
+    pub fn is_empty(&self) -> bool {
+        self.end <= self.start
+    }
+
+    /// Hidden-size norms per layer: two, four with Gemma's sandwich norms, one for a
+    /// single-mixer hybrid layer (Nemotron-H).
+    pub fn norms(&self) -> u64 {
+        if self.single_norm {
+            1
+        } else if self.extra_norms {
+            4
+        } else {
+            2
+        }
+    }
+
+    /// Parameters of one layer of the group, per class (its hidden-size norms included).
+    pub fn layer_params(&self, hidden: u64) -> ParamCounts {
+        let mut c = ParamCounts::new();
+        self.attention.params(hidden, &mut c);
+        self.ffn.params(hidden, &mut c);
+        add(&mut c, TensorClass::Norm, self.norms() * hidden);
+        if self.role == LayerRole::Mtp {
+            // DeepSeek MTP: enorm, hnorm, the final norm of the shared head, and eh_proj (2h -> h).
+            add(&mut c, TensorClass::Norm, 3 * hidden);
+            add(&mut c, TensorClass::MtpProj, 2 * hidden * hidden);
+        }
+        c
+    }
+}
+
+/// Summary figures of a spec.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Summary {
+    /// All parameters of the main model (MTP excluded).
+    pub total_params: u64,
+    /// MTP module parameters, excluding embedding and LM head (engines share those).
+    pub mtp_params: u64,
+    /// Parameters per class over the main model.
+    pub params_by_class: ParamCounts,
+    /// Matmul parameters one decode token uses (embedding lookup excluded, LM head included).
+    pub active_matmul_params: u64,
+    /// KV-cache elements per token summed over the main model's layers.
+    pub kv_elements_per_token: u64,
+    /// Recurrent SSM state per request summed over the main model's layers, elements (linear
+    /// attention; 0 without it).
+    #[serde(default)]
+    pub ssm_state_elements: u64,
+    /// Short-convolution state per request, likewise.
+    #[serde(default)]
+    pub conv_state_elements: u64,
+    /// Main-model decoder layers.
+    pub layers: u32,
+    /// Vision encoder and projector parameters (0 for a text-only model); not in
+    /// `total_params`, which is the language model's.
+    #[serde(default)]
+    pub vision_params: u64,
+}
+
+impl ModelSpec {
+    /// Main-model groups (MTP excluded).
+    pub fn decoder_groups(&self) -> impl Iterator<Item = &LayerGroup> {
+        self.groups.iter().filter(|g| g.role == LayerRole::Decoder)
+    }
+
+    /// Parameters per class over the main model. O(groups).
+    pub fn params_by_class(&self) -> ParamCounts {
+        let h = u64::from(self.hidden);
+        let v = u64::from(self.vocab);
+        let mut c = ParamCounts::new();
+        add(&mut c, TensorClass::Embedding, v * h);
+        if !self.tied_embeddings {
+            add(&mut c, TensorClass::LmHead, v * h);
+        }
+        add(&mut c, TensorClass::Norm, h); // final norm
+        for g in self.decoder_groups() {
+            for (class, n) in g.layer_params(h) {
+                add(&mut c, class, n * u64::from(g.len()));
+            }
+        }
+        c
+    }
+
+    /// Summary figures. O(groups).
+    pub fn summary(&self) -> Summary {
+        let h = u64::from(self.hidden);
+        let by_class = self.params_by_class();
+        let mut active = u64::from(self.vocab) * h; // LM head (tied or not)
+        let mut kv = 0;
+        let (mut ssm, mut conv) = (0, 0);
+        let mut layers = 0;
+        for g in self.decoder_groups() {
+            let n = u64::from(g.len());
+            let mut attn = ParamCounts::new();
+            g.attention.params(h, &mut attn);
+            let attn_mm: u64 = attn
+                .iter()
+                .filter(|(c, _)| **c != TensorClass::Norm)
+                .map(|(_, n)| n)
+                .sum();
+            active += n * (attn_mm + g.ffn.active_params(h));
+            kv += n * g.attention.kv_elements_per_token();
+            let (s, c) = g.attention.state_elements();
+            (ssm, conv) = (ssm + n * s, conv + n * c);
+            layers += g.len();
+        }
+        let mtp_params = self
+            .groups
+            .iter()
+            .filter(|g| g.role == LayerRole::Mtp)
+            .map(|g| u64::from(g.len()) * g.layer_params(h).values().sum::<u64>())
+            .sum();
+        Summary {
+            total_params: by_class.values().sum(),
+            mtp_params,
+            params_by_class: by_class,
+            active_matmul_params: active,
+            kv_elements_per_token: kv,
+            ssm_state_elements: ssm,
+            conv_state_elements: conv,
+            layers,
+            vision_params: self.vision.map_or(0, |v| {
+                let (a, b) = v.params(h);
+                a + b
+            }),
+        }
+    }
+}

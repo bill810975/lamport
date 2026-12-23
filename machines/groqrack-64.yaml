@@ -1,0 +1,154 @@
+# GroqRack (64 active GroqChip1 / TSP v1 accelerators across 8x 8-card GroqNode servers),
+# interconnected via Groq's RealScale chip-to-chip Dragonfly network (no external switches).
+#
+# Primary sources (all checked 2026-12-16):
+# - Dennis Abts et al., "Think Fast: A Tensor Streaming Processor (TSP) for Accelerating
+#   Deep Learning Workloads", ACM/IEEE ISCA 2020 (doi:10.1109/ISCA45697.2020.00023):
+#   https://cdn.sanity.io/files/chol0sk5/production/16e7e13197dfe5f52d3b0ed62e29620662c38743.pdf
+# - Dennis Abts et al., "A Software-Defined Tensor Streaming Multiprocessor for Large-Scale
+#   Machine Learning", ACM/IEEE ISCA 2022 (doi:10.1145/3470496.3527405):
+#   https://cdn.sanity.io/files/chol0sk5/production/81d0c45ed70a10f1804bbd82f2d0076af1186ff0.pdf
+# - GroqCard Accelerator Product Brief:
+#   https://cdn.sanity.io/files/chol0sk5/production/ec9c0e1b3f1e07f7389df879af71529abd66d662.pdf
+# - GroqNode Server Product Brief:
+#   https://cdn.sanity.io/files/chol0sk5/production/7a32f5b5843eb1c12279dbf23fa23e3da5f07f62.pdf
+# - RealScale Chip-to-Chip Interconnect Technology Technical Document:
+#   https://cdn.sanity.io/files/chol0sk5/production/e46afbbba8b35a206499c165eb457502a52e710f.pdf
+# - STAC-ML Markets Inference Audited Benchmark (SUT ID: GROQ221014, GroqNode GN1-B8C):
+#   https://docs.stacresearch.com/GROQ221014
+#
+# Notes:
+# - Capacity convention: ISCA 2020 and ISCA 2022 state 220 MiB of globally shared on-die SRAM
+#   per TSP (220 * 1024^2 = 230,686,720 B, rounded to 230 MB in GroqCard marketing briefs).
+#   The exact binary figure (220 MiB) is used here; 64 active chips yield 14,080 MiB (13.75 GiB).
+#   A physical GroqRack houses 8 active compute GroqNodes plus 1 spare/redundant node; this
+#   file models the 64 active compute chips.
+# - Host staging tier: Each 8-card GroqNode (GN1-B8C) houses dual AMD EPYC CPUs (7313 in the
+#   GroqNode brief; 7413 in the STAC-ML audited unit) and 1024 GiB DDR4-3200 host DRAM
+#   (16 x 64 GiB; audited STAC-ML GROQ221014 / GroqNode brief), giving an equal-share upper
+#   bound of 128 GiB per GroqCard (8192 GiB across 8 active nodes) behind each card's PCIe
+#   Gen4 x16 host interface (16 GT/s x 16 x 128/130 / 8 = 31.508 GB/s per direction coded line
+#   rate). Host memory is scratch/staging only (decode_from_host: false); active weights and
+#   KV cache must remain resident in on-die SRAM.
+# - Host DRAM bandwidth and NVMe: each GroqNode's 2 EPYC sockets give 2 x 204.8 GB/s (AMD, 8 ch DDR4-3200) = 409.6 GB/s,
+#   modelled as shared node host_dram over devices 0..7 (via on the pcie path). The GroqNode brief lists an
+#   integrated 7.68 TB PCIe NVMe SSD (0.96 TB/card) without any drive throughput, so the nvme tier reuses the
+#   pcie path as a ceiling.
+# - Rack NVMe server not modelled: the GroqRack GR1-B9A spec sheet lists a separate NVMe server and 2 x 100GE
+#   data switches, but publishes neither the server's uplinks nor per-node cabling, so no route to it is claimed.
+#   node_nic (GroqNode brief, 200 Gb/s = 25 GB/s) is kept as a sourced per-node figure; no path uses it.
+# - Streaming roofline: SRAM and PCIe paths omit latency_ns (no startup term), matching tpu-v6e-8.yaml.
+# - Interconnect: Each TSP partitions its 11 RealScale C2C links into 7 local all-to-all links
+#   inside an 8-chip GroqNode and 4 global links (32 external ports per node; ISCA 2022).
+#   ISCA 2022 footnote 2 notes that deployed systems operate links at 25 Gbps/lane x 4 lanes
+#   = 100 Gbps = 12.5 GB/s per link per direction (vs 30 Gbps / 15 GB/s peak in the RealScale
+#   brief). Using the operated rate uniformly at both levels gives 7 x 12.5 = 87.5 GB/s per
+#   chip locally and 4 x 12.5 = 50 GB/s global bisection bandwidth per TSP. Pipelined network
+#   latency is 722 ns per hop (ISCA 2022).
+# - Not calibrated on hardware: compute efficiencies are uncalibrated defaults (marked assumed).
+# - See experiments/groq/check.py for an uncalibrated TPOT diagnostic against GroqCloud's
+#   published Llama 3 8B throughput (877 tok/s, Artificial Analysis / Groq blog, April 2024).
+schema: machine-v1
+name: groqrack-64
+description: "GroqRack (64x GroqChip1 / TSP v1 across 8x 8-card GroqNode servers), RealScale Dragonfly interconnect"
+cost_kind: layerwise
+device_count: 64
+vendor_totals:
+  per: machine
+  tiers:
+    sram: {capacity_bytes: 14080MiB, read_bytes_per_s: 5120TB/s}
+    host: {capacity_bytes: 8192GiB}
+    nvme: {capacity_bytes: 61.44TB}
+  peak_flops_per_s: {int8: 48000e12, fp16: 12032e12}
+  source:
+    ref: "64 active GroqChip1/TSP accelerators (8 compute GroqNodes x 8 GroqCards; GroqRack Compute Cluster / RealScale TechDoc): 64 x 220 MiB = 14,080 MiB (13.75 GiB) SRAM (Abts et al., ISCA 2020 & ISCA 2022); 64 x 80 TB/s = 5,120 TB/s on-die bandwidth, 64 x 750 TOPS = 48 POPS INT8, 64 x 188 TFLOPS = 12.032 PFLOPS FP16 (GroqCard Accelerator Product Brief); 8 active GroqNodes x 1024 GiB = 8192 GiB host DDR4 (GroqNode GN1-B8C Product Brief; STAC-ML audited GROQ221014)"
+    confidence: vendor_doc
+device:
+  paths:
+    - id: sram
+      read_bytes_per_s: 80TB/s
+      source:
+        ref: "80 TB/s aggregate on-die SRAM bandwidth per GroqChip1/TSP at 900 MHz (GroqCard Accelerator Product Brief: https://cdn.sanity.io/files/chol0sk5/production/ec9c0e1b3f1e07f7389df879af71529abd66d662.pdf). Streaming roofline only (latency_ns omitted)."
+        confidence: vendor_doc
+    - id: pcie
+      read_bytes_per_s: 31507692307.69231
+      write_bytes_per_s: 31507692307.69231
+      duplex: full
+      via: [host_dram]
+      source:
+        ref: "PCIe Gen4 x16 host interface per GroqCard GC1-010B (GroqCard Accelerator Product Brief; Molex/BittWare GroqCard datasheet): 16 GT/s x 16 lanes x (128/130) / 8 = 31.508 GB/s coded line rate per direction (published as up to 31.5 GB/s). Streaming roofline ceiling only (latency_ns omitted)."
+        confidence: vendor_doc
+  tiers:
+    - name: sram
+      kind: sram
+      path: sram
+      capacity_bytes: 220MiB
+      kv_formats: [fp16]
+      uses: [weights, kv, scratch]
+      source:
+        ref: "220 MiB globally shared on-die SRAM per TSP (Abts et al., ISCA 2020, doi:10.1109/ISCA45697.2020.00023; ISCA 2022, doi:10.1145/3470496.3527405; rounded to 230 MB decimal in GroqCard Product Brief)"
+        confidence: paper
+    - name: host
+      kind: host
+      path: pcie
+      capacity_bytes: 128GiB
+      uses: [scratch]
+      source:
+        ref: "1024 GiB host DDR4-3200 (16 x 64 GiB) per 8-card GroqNode GN1-B8C / 8 GroqCards = 128 GiB equal-share upper bound per device before OS/runtime reserves (GroqNode Server Product Brief; STAC-ML audited benchmark GROQ221014, https://docs.stacresearch.com/GROQ221014). Host staging/scratch only; decode_from_host is false."
+        confidence: vendor_doc
+    - name: nvme
+      kind: nvme
+      path: pcie
+      capacity_bytes: 960GB
+      uses: [scratch]
+      source:
+        ref: "Integrated 7.68 TB PCIe NVMe SSD device on-host per 8-card GroqNode GN1-B8C (GroqNode Server Product Brief, p.2, High-performance Storage; https://cdn.sanity.io/files/chol0sk5/production/7a32f5b5843eb1c12279dbf23fa23e3da5f07f62.pdf) / 8 GroqCards = 0.96 TB equal-share upper bound per card (61.44 TB across 8 active nodes). Local data scratch only; the brief gives no drive interface or throughput figure, so this tier reuses the card PCIe host path as a ceiling (the drive itself may be slower)."
+        confidence: vendor_doc
+  compute:
+    peak_flops_per_s:
+      int8: 750e12
+      fp16: 188e12
+    efficiency: {decode: 0.7, prefill: 0.75, attention: 0.6}
+    source:
+      ref: "Dense peaks at 900 MHz: 750 TOPS INT8 and 188 TFLOPS FP16 per GroqChip1/TSP (GroqCard Accelerator Product Brief, vendor_doc; ALCF Groq AI Testbed docs). Block marked assumed because decode/prefill/attention efficiencies are uncalibrated defaults."
+      confidence: assumed
+topology:
+  - level: node
+    devices: 8
+    bytes_per_s: 87.5GB/s
+    link_bytes_per_s: 12.5GB/s
+    hop_ns: 722
+    shared: false
+    source:
+      ref: "GroqNode 8-chip all-to-all local group: each TSP partitions its 11 RealScale C2C links into 7 local links and 4 global links (Abts et al., ISCA 2022, doi:10.1145/3470496.3527405). Footnote 2 reports deployed links operate at 25 Gbps/lane x 4 lanes = 100 Gbps = 12.5 GB/s per link per direction (vs 30 Gbps / 15 GB/s peak in the RealScale brief), giving 7 x 12.5 = 87.5 GB/s per chip per direction; pipelined network latency is 722 ns per hop (Abts et al., ISCA 2022)."
+      confidence: paper
+  - level: rack
+    devices: 8
+    bytes_per_s: 50GB/s
+    hop_ns: 722
+    shared: false
+    source:
+      ref: "GroqRack 8-node (64-TSP) all-to-all Dragonfly group via 32 external RealScale ports per node (4 global links per TSP): at the operated 25 Gbps/lane x 4 lanes = 12.5 GB/s per link (Abts et al., ISCA 2022, doi:10.1145/3470496.3527405, footnote 2), 4 x 12.5 = 50 GB/s global bisection bandwidth per TSP and 722 ns per hop (Abts et al., ISCA 2022; GroqNode Product Brief)."
+      confidence: paper
+shared_nodes:
+  - id: host_dram
+    bytes_per_s: 409.6GB/s
+    devices: [0, 1, 2, 3, 4, 5, 6, 7]
+    source:
+      ref: "Each 8-card GroqNode has 2 x AMD EPYC (7313 per GroqNode brief p.2; 7413 in STAC-ML GROQ221014) with DDR4-3200: AMD lists 8 memory channels, up to 3200 MT/s, Per Socket Mem BW 204.8 GB/s for both the EPYC 7313 and 7413 (https://www.amd.com/en/products/processors/server/epyc/7003-series/amd-epyc-7413.html), so 2 x 204.8 = 409.6 GB/s peak per node (16 x 64 GB RDIMMs populate both sockets), shared by the node's 8 GroqCards (51.2 GB/s equal share per card). Representative node [0..7] enforces the 8-card sharing cap for plans of 2..64 cards."
+      confidence: vendor_doc
+  - id: node_nic
+    bytes_per_s: 25GB/s
+    devices: [0, 1, 2, 3, 4, 5, 6, 7]
+    source:
+      ref: "GroqNode GN1-B8C Server Product Brief p.2, Cluster-ready row: '200Gb/s HDR Infiniband or Ethernet NIC' (https://cdn.sanity.io/files/chol0sk5/production/7a32f5b5843eb1c12279dbf23fa23e3da5f07f62.pdf): 200 Gb/s / 8 = 25 GB/s line rate per direction, shared by the node's 8 GroqCards (3.125 GB/s equal share). The brief gives no NIC count; one NIC is modelled. Representative node [0..7]."
+      confidence: vendor_doc
+capabilities:
+  hal_level: 0
+  decode_from_host: false
+vendor_rules:
+  - rule: "weights and KV cache resident in globally shared on-die SRAM across the RealScale Dragonfly mesh; no HBM or host-DRAM decode"
+    source: "Abts et al., ISCA 2022 (doi:10.1145/3470496.3527405); RealScale Chip-to-Chip Interconnect Technology TechDoc"
+source:
+  ref: "Abts et al., ISCA 2020 (doi:10.1109/ISCA45697.2020.00023) & ISCA 2022 (doi:10.1145/3470496.3527405); GroqCard, GroqNode, and RealScale official technical briefs; STAC-ML GROQ221014"
+  confidence: paper

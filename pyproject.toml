@@ -1,0 +1,61 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "lamport"
+description = "Memory-aware deployment planner and sizer for LLM inference on memory-centric accelerators and GPUs"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dynamic = ["version"]
+# Public calibration (--calibration public, calibrate public) needs NumPy; silicon cost files and
+# calibration corpora are YAML. SciPy is only for the NumPy reference model (the reference extra).
+dependencies = ["numpy>=2.0", "pyyaml>=6.0.2"]
+classifiers = [
+  "Programming Language :: Rust",
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: Apache Software License",
+]
+
+[project.optional-dependencies]
+# The NumPy reference model (test oracle and experiments).
+reference = ["scipy>=1.14"]
+
+[project.scripts]
+lamport = "lamport.cli:main"
+
+[dependency-groups]
+dev = ["lamport[reference]", "pytest>=8", "ruff>=0.8", "mypy>=1.13", "maturin>=1.16,<2", "jsonschema>=4.23", "types-pyyaml", "types-jsonschema"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "lamport._core"
+manifest-path = "crates/lamport-py/Cargo.toml"
+features = []
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "N", "SIM", "RUF", "PL", "NPY"]
+ignore = ["PLR0913", "PLR2004"]
+
+[tool.ruff.lint.per-file-ignores]
+# pytest passes parametrized cases positionally
+"tests/**" = ["PLR0917"]
+# Experiments are throwaway (engineering-principles.md section 6): complexity lints only
+"experiments/**" = ["PLR0912", "PLR0915", "PLR0917", "PLC0415"]
+
+[tool.mypy]
+strict = true
+files = ["python/lamport", "tests/python", "tools"]
+
+[[tool.mypy.overrides]]
+# Optional frameworks, imported only by the Shardy/DTensor loaders and their tests.
+module = ["jax", "jax.*", "torch", "torch.*", "transformers", "transformers.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]

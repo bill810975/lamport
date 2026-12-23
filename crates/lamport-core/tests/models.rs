@@ -1,0 +1,1091 @@
+//! Model specs from the pinned HF configs in `models/` match the published checkpoint sizes.
+#![allow(clippy::cast_precision_loss)]
+
+use std::path::{Path, PathBuf};
+
+use lamport_core::model::{AttnMode, LayerRole, ModelSpec, TensorClass};
+
+fn config(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../models")
+        .join(name)
+        .join("config.json")
+}
+
+fn spec(name: &str) -> ModelSpec {
+    ModelSpec::from_hf_config_path(config(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+/// Exact parameter counts: tensor bytes from the pinned checkpoint's index or single-file
+/// header, divided by 2 bytes (BF16 checkpoints).
+#[test]
+fn dense_and_moe_totals_are_exact() {
+    for (name, total_size_bytes) in [
+        ("llama-3.1-8b", 16_060_522_496_u64),
+        ("llama-3.1-70b", 141_107_412_992),
+        // Single safetensors file, with no separate output weight for the tied head.
+        ("qwen3-0.6b-base", 1_192_099_840),
+        ("qwen3-30b-a3b", 61_064_245_248),
+        ("qwen3-32b", 65_524_246_528),
+        ("qwen3-235b-a22b", 470_187_269_120),
+        // Hermes-3 fine-tune: identical architecture to Llama-3.1-405B (Meta's repo is gated).
+        ("llama-3.1-405b", 811_706_777_600),
+        ("mistral-7b-v0.1", 14_483_464_192),
+    ] {
+        let s = spec(name).summary();
+        assert_eq!(s.total_params, total_size_bytes / 2, "{name}");
+    }
+}
+
+#[test]
+fn deepseek_v3_matches_published_sizes() {
+    let m = spec("deepseek-v3");
+    let s = m.summary();
+    // Exact: the index's total_size / 2 counts every stored element. The FP8 checkpoint stores
+    // our parameters, the MTP layer's own copies of the embedding and head, and one FP32 scale per
+    // 128x128 block of each FP8 matrix: 41,540,496 scales for this config (eh_proj stays BF16).
+    let index_elements: u64 = 1_369_062_772_000 / 2;
+    let block_scales: u64 = 41_540_496;
+    let emb_head = 2 * u64::from(m.vocab) * u64::from(m.hidden);
+    assert_eq!(
+        s.total_params + s.mtp_params + emb_head + block_scales,
+        index_elements
+    );
+    assert_eq!(s.total_params, 671_026_419_200); // "671B" in the DeepSeek-V3 report
+    let rel = |a: u64, b: f64| ((a as f64) - b).abs() / b;
+    // Active: 37B includes the embedding; ours counts the LM head but not the embedding lookup.
+    let active_with_emb = s.active_matmul_params + u64::from(m.vocab) * u64::from(m.hidden);
+    assert!(
+        rel(active_with_emb, 37e9) < 0.03,
+        "active {active_with_emb}"
+    );
+    assert_eq!(m.groups.len(), 3); // 3 dense, 58 MoE, 1 MTP
+    assert_eq!((m.groups[0].start, m.groups[0].end), (0, 3));
+    assert_eq!((m.groups[1].start, m.groups[1].end), (3, 61));
+    assert_eq!(m.groups[2].role, LayerRole::Mtp);
+    // MLA caches kv_lora_rank + rope dim per token per layer.
+    assert_eq!(s.kv_elements_per_token, 61 * (512 + 64));
+}
+
+/// Kimi-K2 (`kimi_k2`, DeepseekV3ForCausalLM, no MTP layer). Unlike DeepSeek-V3's index, its
+/// `total_size` counts real bytes: FP8 matrices 1 byte, BF16 embedding/head/norms/router 2 bytes,
+/// one FP32 scale per 128x128 block (62,495,192 for this config), and the router's score bias in
+/// FP32 (+2 bytes on each of 60 x 384). That leaves 6,832 bytes (112 per layer, 6.6e-9 of the
+/// total) unexplained, so the check is to 1e-8 rather than exact.
+#[test]
+fn kimi_k2_matches_checkpoint_bytes() {
+    use TensorClass::{
+        AttnOut, AttnQkv, Embedding, Expert, LmHead, Mlp, Norm, Router, SharedExpert,
+    };
+    let m = spec("kimi-k2");
+    let s = m.summary();
+    let c = |k: TensorClass| *s.params_by_class.get(&k).unwrap_or(&0);
+    let fp8 = c(AttnQkv) + c(AttnOut) + c(Mlp) + c(Expert) + c(SharedExpert);
+    let bf16 = c(Embedding) + c(LmHead) + c(Router) + c(Norm);
+    assert_eq!(fp8 + bf16, s.total_params);
+    let bytes = fp8 + 2 * bf16 + 4 * 62_495_192 + 2 * 60 * 384;
+    let index: u64 = 1_029_173_256_720;
+    assert_eq!(index.checked_sub(bytes), Some(6_832));
+    assert_eq!(s.mtp_params, 0);
+    assert_eq!(m.groups.len(), 2); // 1 dense, 60 MoE
+    assert!(s.total_params > 1_000_000_000_000);
+}
+
+#[test]
+fn qwen3_moe_active_params() {
+    let m = spec("qwen3-30b-a3b");
+    let s = m.summary();
+    // Model card: 3.3B activated (including the embedding).
+    let active = s.active_matmul_params + u64::from(m.vocab) * u64::from(m.hidden);
+    assert!(
+        (active as f64 - 3.3e9).abs() / 3.3e9 < 0.03,
+        "active {active}"
+    );
+    assert_eq!(s.kv_elements_per_token, 48 * 2 * 4 * 128);
+    assert!(
+        s.params_by_class[&TensorClass::Expert] > 29 * s.params_by_class[&TensorClass::AttnQkv]
+    );
+}
+
+#[test]
+fn llama_kv_and_attention_flops() {
+    let m = spec("llama-3.1-8b");
+    let s = m.summary();
+    assert_eq!(s.kv_elements_per_token, 32 * 2 * 8 * 128); // 128 KiB/token in BF16
+    assert_eq!(m.groups.len(), 1);
+    assert_eq!(
+        m.groups[0]
+            .attention
+            .flops_per_context_token(AttnMode::Decode),
+        4 * 32 * 128
+    );
+}
+
+#[test]
+fn rejects_unsupported_and_incomplete_configs() {
+    assert!(ModelSpec::from_hf_config_str("x", r#"{"model_type": "gpt2"}"#).is_err());
+    let missing = r#"{"model_type": "llama", "hidden_size": 4096, "vocab_size": 10,
+        "num_hidden_layers": 2, "num_attention_heads": 32}"#;
+    let err = ModelSpec::from_hf_config_str("x", missing)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("intermediate_size"), "{err}");
+    assert!(ModelSpec::from_hf_config_str("x", "not json").is_err());
+}
+
+/// Sliding windows follow HF's own rules (`layer_types`; Mistral's `sliding_window`; Qwen's
+/// `use_sliding_window` + `max_window_layers`) and split layer groups where they change.
+#[test]
+fn sliding_windows() {
+    let m = spec("mistral-7b-v0.1");
+    assert_eq!(m.groups.len(), 1);
+    assert_eq!(m.groups[0].window, Some(4096));
+    assert!(
+        spec("llama-3.1-8b")
+            .groups
+            .iter()
+            .all(|g| g.window.is_none())
+    );
+    assert!(
+        spec("qwen3-30b-a3b")
+            .groups
+            .iter()
+            .all(|g| g.window.is_none())
+    );
+
+    let qwen = |extra: &str| {
+        let text = format!(
+            r#"{{"model_type": "qwen2", "hidden_size": 64, "vocab_size": 10,
+            "num_hidden_layers": 4, "num_attention_heads": 4, "intermediate_size": 128,
+            "sliding_window": 1024, "max_window_layers": 2{extra}}}"#
+        );
+        ModelSpec::from_hf_config_str("q", &text).unwrap()
+    };
+    // Qwen2.5 ships sliding_window with use_sliding_window false: no windows.
+    assert!(qwen("").groups.iter().all(|g| g.window.is_none()));
+    let on = qwen(r#", "use_sliding_window": true"#);
+    let spans: Vec<_> = on
+        .groups
+        .iter()
+        .map(|g| (g.start, g.end, g.window))
+        .collect();
+    assert_eq!(spans, [(0, 2, None), (2, 4, Some(1024))]);
+
+    let alt = qwen(
+        r#", "layer_types": ["sliding_attention", "full_attention",
+        "sliding_attention", "full_attention"]"#,
+    );
+    let w: Vec<_> = alt.groups.iter().map(|g| g.window).collect();
+    assert_eq!(w, [Some(1024), None, Some(1024), None]);
+
+    let bad = |extra: &str| {
+        let text = format!(
+            r#"{{"model_type": "llama", "hidden_size": 64, "vocab_size": 10,
+            "num_hidden_layers": 2, "num_attention_heads": 4, "intermediate_size": 128{extra}}}"#
+        );
+        ModelSpec::from_hf_config_str("b", &text)
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(bad(r#", "layer_types": ["full_attention"]"#).contains("1 entries for 2"));
+    let unknown = r#", "layer_types": ["linear_attention", "full_attention"]"#;
+    assert!(bad(unknown).contains("unsupported layer type"));
+    let no_width = r#", "layer_types": ["sliding_attention", "full_attention"]"#;
+    assert!(bad(no_width).contains("sliding_window"));
+}
+
+/// gpt-oss: `total_size` counts real bytes. Expert matrices are MXFP4 (4 bits + one 8-bit scale
+/// per 32 elements = 4.25 bits); everything else (attention, sinks, router, expert biases,
+/// embeddings, norms) is BF16. Windows alternate (128 tokens, then full).
+#[test]
+fn gpt_oss_matches_checkpoint_bytes() {
+    for (name, layers, experts, total_size_bytes) in [
+        ("gpt-oss-20b", 24_u64, 32_u64, 13_761_264_768_u64),
+        ("gpt-oss-120b", 36, 128, 65_248_815_744),
+    ] {
+        let m = spec(name);
+        let s = m.summary();
+        let (h, i) = (2880_u64, 2880_u64);
+        let mxfp4 = layers * experts * 3 * h * i;
+        let bytes = 2 * (s.total_params - mxfp4) + mxfp4 * 17 / 32; // 4.25 bits = 17/32 byte
+        assert_eq!(bytes, total_size_bytes, "{name}");
+        let w: Vec<_> = m.groups.iter().map(|g| g.window).collect();
+        assert_eq!(
+            w.len(),
+            usize::try_from(layers).unwrap(),
+            "{name}: alternating groups"
+        );
+        assert!(w.iter().step_by(2).all(|x| *x == Some(128)), "{name}");
+        assert!(w.iter().skip(1).step_by(2).all(Option::is_none), "{name}");
+    }
+}
+
+/// DeepSeek-V3.2 (DeepSeek Sparse Attention): DeepSeek-V3 plus a lightning indexer per layer.
+/// Its index's `total_size` also counts every stored element twice, as V3's does. Per layer the
+/// indexer adds `wq_b` (FP8, 8192 x 1536), `wk` (FP8, 128 x 7168), `weights_proj` (BF16,
+/// 64 x 7168) and `k_norm` (F32 weight and bias), plus the FP8 matrices' block scales
+/// (64 x 12 and 1 x 56), read from the checkpoint's safetensors headers.
+#[test]
+fn deepseek_v32_matches_checkpoint_elements() {
+    let m = spec("deepseek-v3.2");
+    let s = m.summary();
+    let index_elements: u64 = 1_370_793_842_752 / 2;
+    let indexer_scales: u64 = 62 * (64 * 12 + 56); // 61 layers and the MTP layer
+    let block_scales: u64 = 41_540_496 + indexer_scales;
+    let emb_head = 2 * u64::from(m.vocab) * u64::from(m.hidden);
+    assert_eq!(
+        s.total_params + s.mtp_params + emb_head + block_scales,
+        index_elements
+    );
+    // The latent and rope key, plus one 128-element indexer key, per token per layer.
+    assert_eq!(s.kv_elements_per_token, 61 * (512 + 64 + 128));
+    let v3 = spec("deepseek-v3").summary();
+    let per_layer = 8192 * 1536 + 128 * 7168 + 64 * 7168 + 2 * 128;
+    assert_eq!(s.total_params - v3.total_params, 61 * per_layer);
+}
+
+/// Llama 4 Scout and Maverick (multimodal `llama4`; the language model is `text_config`). The
+/// checkpoints are BF16; `total_size / 2` is the language model plus the vision encoder and
+/// projector, whose 871,932,416 elements (summed from the safetensors headers) Lamport does not
+/// model. Scout: every layer MoE (16 experts); Maverick: alternate layers MoE (128 experts), the
+/// rest dense with `intermediate_size_mlp`. Every fourth layer is global (NoPE); the others use
+/// 8,192-token chunked attention.
+#[test]
+fn llama4_matches_checkpoint_elements() {
+    const VISION: u64 = 871_932_416;
+    for (name, total_size_bytes, moe_groups) in [
+        ("llama-4-scout", 217_283_587_072_u64, 48_usize),
+        ("llama-4-maverick", 803_167_562_752, 24),
+    ] {
+        let m = spec(name);
+        let s = m.summary();
+        assert_eq!(s.total_params + VISION, total_size_bytes / 2, "{name}");
+        assert_eq!(s.layers, 48);
+        let mut chunked = 0;
+        let mut moe = 0;
+        for g in &m.groups {
+            assert!(g.window.is_none());
+            for i in g.start..g.end {
+                assert_eq!(g.chunk.is_none(), (i + 1) % 4 == 0, "{name} layer {i}");
+                chunked += u32::from(g.chunk == Some(8192));
+                moe += usize::from(matches!(g.ffn, lamport_core::model::Ffn::Moe { .. }));
+            }
+        }
+        assert_eq!((chunked, moe), (36, moe_groups), "{name}");
+    }
+    // 17B active: one routed and one shared expert per MoE layer (LM head counted, embedding not).
+    let active = spec("llama-4-scout").summary().active_matmul_params;
+    let emb = 202_048_u64 * 5120;
+    assert!(
+        (active + emb).abs_diff(17_000_000_000) < 300_000_000,
+        "{active}"
+    );
+}
+
+/// Chunked attention outside Llama 4: `layer_types` with `chunked_attention` needs a chunk size.
+#[test]
+fn chunked_layer_types() {
+    let cfg = |extra: &str| {
+        format!(
+            r#"{{"model_type": "llama", "hidden_size": 256, "num_hidden_layers": 2,
+            "num_attention_heads": 4, "intermediate_size": 512, "vocab_size": 1000,
+            "layer_types": ["chunked_attention", "full_attention"]{extra}}}"#
+        )
+    };
+    let m = ModelSpec::from_hf_config_str("t", &cfg(r#", "attention_chunk_size": 64"#)).unwrap();
+    let c: Vec<_> = m.groups.iter().map(|g| (g.chunk, g.window)).collect();
+    assert_eq!(c, [(Some(64), None), (None, None)]);
+    let e = ModelSpec::from_hf_config_str("t", &cfg("")).unwrap_err();
+    assert!(e.to_string().contains("attention_chunk_size"), "{e}");
+}
+
+/// Gemma 2 and 3: four hidden-size norms per layer, Gemma 3's QK norm, tied embeddings. The
+/// multimodal Gemma 3 checkpoints add a SigLIP vision tower and a projector, modelled as the
+/// spec's `vision` (`vision_params`): with them every checkpoint matches exactly. Gemma 3 1B ships
+/// one `model.safetensors` and no index: its 999,885,952 elements are summed from that file's
+/// header. The vision tower alone is 416,866,032 elements there (also from the headers).
+#[test]
+fn gemma_matches_checkpoint_elements() {
+    for (name, elements, multimodal) in [
+        ("gemma-2-9b", 18_483_411_968_u64 / 2, false),
+        ("gemma-2-27b", 54_454_256_640 / 2, false),
+        ("gemma-3-1b", 999_885_952, false),
+        ("gemma-3-4b", 8_600_158_944 / 2, true),
+        ("gemma-3-27b", 54_864_813_280 / 2, true),
+    ] {
+        let m = spec(name);
+        assert!(m.tied_embeddings, "{name}");
+        let s = m.summary();
+        assert_eq!(s.total_params + s.vision_params, elements, "{name}");
+        assert_eq!(m.vision.is_some(), multimodal, "{name}");
+        if let Some(v) = m.vision {
+            let projector = 1152 * u64::from(m.hidden) + 1152;
+            assert_eq!(s.vision_params - projector, 416_866_032, "{name}");
+            assert_eq!((v.patches(), v.tokens_per_image), (4096, 256));
+        }
+    }
+}
+
+/// Gemma 2 windows the even layers; Gemma 3 all but every sixth.
+#[test]
+fn gemma_sliding_layers() {
+    for (name, window, global) in [
+        ("gemma-2-9b", 4096, (|i: u32| i % 2 == 1) as fn(u32) -> bool),
+        ("gemma-3-27b", 1024, |i: u32| (i + 1).is_multiple_of(6)),
+    ] {
+        let m = spec(name);
+        for g in &m.groups {
+            for i in g.start..g.end {
+                let want = if global(i) { None } else { Some(window) };
+                assert_eq!(g.window, want, "{name} layer {i}");
+            }
+        }
+    }
+}
+
+/// Qwen3.5 dense (`qwen3_5`) and MoE (`qwen3_5_moe`): Gated DeltaNet on 3 of 4 layers, gated full
+/// attention on every fourth, dense SwiGLU MLP or 256/512-expert MoE with a gated shared expert,
+/// and one MTP layer matching the FFN kind. The checkpoints are BF16 except each linear-attention
+/// layer's `A_log` (`value_heads`) and `norm.weight` (`value_head_dim`), which are stored in FP32
+/// (+2 bytes each). The dynamic-resolution ViT and 2x2 spatial merger are not modelled; their exact
+/// element counts (summed from the safetensors headers and matching `vision_config`) are added to
+/// verify `total_size` to the byte.
+#[test]
+#[allow(clippy::too_many_lines)] // a table of checkpoint cases
+fn qwen35_matches_checkpoint_bytes() {
+    struct Case {
+        name: &'static str,
+        total_size_bytes: u64,
+        vision_elements: u64,
+        tied: bool,
+        linear_layers: u64,
+        full_layers: u64,
+        v_heads: u64,
+        kv_heads: u64,
+        expected_active_approx: Option<f64>,
+        /// Qwen3.5 stores `A_log` and the gated norm in FP32; Qwen3.6 stores everything in BF16.
+        fp32_linear: bool,
+    }
+    let cases = [
+        Case {
+            name: "qwen3.5-4b",
+            total_size_bytes: 9_319_737_856,
+            vision_elements: 333_514_240,
+            tied: true,
+            linear_layers: 24,
+            full_layers: 8,
+            v_heads: 32,
+            kv_heads: 4,
+            expected_active_approx: None,
+            fp32_linear: true,
+        },
+        Case {
+            name: "qwen3.5-27b",
+            total_size_bytes: 55_562_872_800,
+            vision_elements: 460_730_096,
+            tied: false,
+            linear_layers: 48,
+            full_layers: 16,
+            v_heads: 48,
+            kv_heads: 4,
+            expected_active_approx: None,
+            fp32_linear: true,
+        },
+        Case {
+            name: "qwen3.5-35b-a3b",
+            total_size_bytes: 71_903_655_008,
+            vision_elements: 446_571_248,
+            tied: false,
+            linear_layers: 30,
+            full_layers: 10,
+            v_heads: 32,
+            kv_heads: 2,
+            expected_active_approx: Some(3.0e9),
+            fp32_linear: true,
+        },
+        Case {
+            name: "qwen3.5-397b-a17b",
+            total_size_bytes: 806_795_875_168,
+            vision_elements: 456_010_480,
+            tied: false,
+            linear_layers: 45,
+            full_layers: 15,
+            v_heads: 64,
+            kv_heads: 2,
+            expected_active_approx: Some(17.0e9),
+            fp32_linear: true,
+        },
+        // Qwen3.6 (#136 follow-up): the Qwen3.5 architecture and shapes with new weights, every
+        // tensor in BF16 (element counts from the safetensors headers; same as Qwen3.5's).
+        Case {
+            name: "qwen3.6-27b",
+            total_size_bytes: 55_562_855_904,
+            vision_elements: 460_730_096,
+            tied: false,
+            linear_layers: 48,
+            full_layers: 16,
+            v_heads: 48,
+            kv_heads: 4,
+            expected_active_approx: None,
+            fp32_linear: false,
+        },
+        Case {
+            name: "qwen3.6-35b-a3b",
+            total_size_bytes: 71_903_645_408,
+            vision_elements: 446_571_248,
+            tied: false,
+            linear_layers: 30,
+            full_layers: 10,
+            v_heads: 32,
+            kv_heads: 2,
+            expected_active_approx: Some(3.0e9),
+            fp32_linear: false,
+        },
+    ];
+    for c in cases {
+        let m = spec(c.name);
+        let s = m.summary();
+        assert_eq!(m.tied_embeddings, c.tied, "{}", c.name);
+        // Every element is BF16 (2 B), plus FP32 A_log (v_heads) and norm (128) on linear layers.
+        let f32_extra_bytes = if c.fp32_linear {
+            2 * c.linear_layers * (c.v_heads + 128)
+        } else {
+            0
+        };
+        let bytes = 2 * (s.total_params + s.mtp_params + c.vision_elements) + f32_extra_bytes;
+        assert_eq!(bytes, c.total_size_bytes, "{}", c.name);
+        assert_eq!(
+            u64::from(s.layers),
+            c.linear_layers + c.full_layers,
+            "{}",
+            c.name
+        );
+        assert_eq!(
+            s.kv_elements_per_token,
+            c.full_layers * 2 * c.kv_heads * 256,
+            "{}",
+            c.name
+        );
+        assert_eq!(
+            s.ssm_state_elements,
+            c.linear_layers * c.v_heads * 128 * 128,
+            "{}",
+            c.name
+        );
+        assert!(s.mtp_params > 0, "{}: one MTP layer", c.name);
+        if let Some(target) = c.expected_active_approx {
+            // Model card reports active parameters without double-counting untied embed + lm_head;
+            // `active_matmul_params` counts the LM head once and excludes the embedding lookup.
+            assert!(
+                ((s.active_matmul_params as f64) - target).abs() / target < 0.05,
+                "{}: active {} vs {target}",
+                c.name,
+                s.active_matmul_params
+            );
+        }
+    }
+}
+
+/// Text-only Qwen3.5 configs (`qwen3_5_text`, `qwen3_5_moe_text`), `full_attention_interval`,
+/// `attn_output_gate: false`, zero MTP layers, and missing `text_config` rejection.
+#[test]
+fn qwen35_text_only_and_options() {
+    let dense = r#"{
+        "model_type": "qwen3_5_text", "hidden_size": 256, "vocab_size": 1000,
+        "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2,
+        "head_dim": 64, "intermediate_size": 512, "full_attention_interval": 4,
+        "linear_num_key_heads": 2, "linear_num_value_heads": 4,
+        "linear_key_head_dim": 32, "linear_value_head_dim": 32,
+        "linear_conv_kernel_dim": 4, "attn_output_gate": false
+    }"#;
+    let m = ModelSpec::from_hf_config_str("d", dense).unwrap();
+    let s = m.summary();
+    assert_eq!(s.mtp_params, 0);
+    assert_eq!(s.kv_elements_per_token, 2 * 2 * 64);
+    assert_eq!(s.ssm_state_elements, 3 * 4 * 32 * 32);
+    // With attn_output_gate false, the full-attention query projection is not doubled.
+    let gated = dense.replace("false", "true");
+    let mg = ModelSpec::from_hf_config_str("dg", &gated).unwrap();
+    assert_eq!(mg.summary().total_params - s.total_params, 256 * 4 * 64);
+
+    let moe = r#"{
+        "model_type": "qwen3_5_moe_text", "hidden_size": 256, "vocab_size": 1000,
+        "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2,
+        "head_dim": 64, "num_experts": 8, "num_experts_per_tok": 2,
+        "moe_intermediate_size": 128, "shared_expert_intermediate_size": 128,
+        "full_attention_interval": 4, "linear_num_key_heads": 2, "linear_num_value_heads": 4,
+        "linear_key_head_dim": 32, "linear_value_head_dim": 32,
+        "linear_conv_kernel_dim": 4, "mtp_num_hidden_layers": 1
+    }"#;
+    let mm = ModelSpec::from_hf_config_str("m", moe).unwrap();
+    assert!(mm.summary().mtp_params > 0);
+
+    let bad = ModelSpec::from_hf_config_str("bad", r#"{"model_type": "qwen3_5"}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(bad.contains("text_config"), "{bad}");
+}
+
+/// Gemma 4 (`gemma4`, `gemma4_unified`): sliding layers at `head_dim` 256, full-attention layers
+/// at `global_head_dim` 512 with `num_global_key_value_heads`, QK norm and sandwich norms, and on
+/// 26B-A4B a dense MLP beside 128 routed experts (top 8) with Gemma 4's scaled router.
+///
+/// Full-attention layers have `attention_k_eq_v`: the checkpoint has no value projection there,
+/// but vLLM loads the key weights into both halves of its fused projection and caches K and V
+/// (`vllm/model_executor/models/gemma4.py`), so the spec counts that projection. The checkpoint
+/// also stores one `layer_scalar` per layer. The language-model elements below are summed from
+/// the safetensors headers; the rest is the vision tower and the multimodal embedders, which
+/// are not modelled. 12B ships one `model.safetensors` (no index); its size is its header's.
+#[test]
+fn gemma4_matches_checkpoint_bytes() {
+    struct Case {
+        name: &'static str,
+        language_model_elements: u64,
+        other_elements: u64,
+        checkpoint_bytes: u64,
+        sliding: u64,
+        full: u64,
+        kv_heads: (u64, u64), // (sliding, full)
+        hidden: u64,
+        moe: bool,
+    }
+    let cases = [
+        Case {
+            name: "gemma-4-31b",
+            language_model_elements: 30_697_345_340,
+            other_elements: 575_743_536,
+            checkpoint_bytes: 62_546_177_752,
+            sliding: 50,
+            full: 10,
+            kv_heads: (16, 4),
+            hidden: 5376,
+            moe: false,
+        },
+        Case {
+            name: "gemma-4-26b-a4b",
+            language_model_elements: 25_233_141_790,
+            other_elements: 572_794_416,
+            checkpoint_bytes: 51_611_872_412,
+            sliding: 25,
+            full: 5,
+            kv_heads: (8, 2),
+            hidden: 2816,
+            moe: true,
+        },
+        Case {
+            name: "gemma-4-12b",
+            language_model_elements: 11_907_350_320,
+            other_elements: 52_379_904,
+            checkpoint_bytes: 2 * (11_907_350_320 + 52_379_904),
+            sliding: 40,
+            full: 8,
+            kv_heads: (8, 1),
+            hidden: 3840,
+            moe: false,
+        },
+    ];
+    for c in cases {
+        let m = spec(c.name);
+        let s = m.summary();
+        assert!(m.tied_embeddings, "{}", c.name);
+        let layers = c.sliding + c.full;
+        assert_eq!(u64::from(s.layers), layers, "{}", c.name);
+        // The value projection vLLM duplicates on full layers, absent from the checkpoint.
+        let v_dup = c.full * c.hidden * c.kv_heads.1 * 512;
+        assert_eq!(
+            s.total_params - v_dup + layers,
+            c.language_model_elements,
+            "{}",
+            c.name
+        );
+        assert_eq!(
+            2 * (c.language_model_elements + c.other_elements),
+            c.checkpoint_bytes,
+            "{}",
+            c.name
+        );
+        // K and V cached on every layer: 2 x 16 x 256 per sliding layer, 2 x 4 x 512 per full.
+        assert_eq!(
+            s.kv_elements_per_token,
+            c.sliding * 2 * c.kv_heads.0 * 256 + c.full * 2 * c.kv_heads.1 * 512,
+            "{}",
+            c.name
+        );
+        let windows: Vec<Option<u32>> = m
+            .groups
+            .iter()
+            .filter(|g| g.role == LayerRole::Decoder)
+            .flat_map(|g| std::iter::repeat_n(g.window, g.len() as usize))
+            .collect();
+        assert_eq!(
+            windows.iter().filter(|w| **w == Some(1024)).count() as u64,
+            c.sliding
+        );
+        assert_eq!(
+            m.groups
+                .iter()
+                .any(|g| matches!(g.ffn, lamport_core::model::Ffn::Moe { .. })),
+            c.moe,
+            "{}",
+            c.name
+        );
+    }
+}
+
+/// Gemma 4 options that no supported checkpoint uses are refused, not mis-modelled.
+#[test]
+fn gemma4_refuses_unmodelled_options() {
+    let base = |extra: &str| {
+        format!(
+            r#"{{"model_type": "gemma4_text", "hidden_size": 256, "vocab_size": 1000,
+            "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
+            "head_dim": 64, "global_head_dim": 128, "num_global_key_value_heads": 1,
+            "intermediate_size": 512, "sliding_window": 64,
+            "layer_types": ["sliding_attention", "full_attention"]{extra}}}"#
+        )
+    };
+    let ok = ModelSpec::from_hf_config_str("g", &base("")).unwrap();
+    assert_eq!(ok.summary().kv_elements_per_token, 2 * 2 * 64 + 2 * 128);
+    for extra in [
+        r#", "hidden_size_per_layer_input": 64"#,
+        r#", "num_kv_shared_layers": 1"#,
+        r#", "use_double_wide_mlp": true"#,
+    ] {
+        let err = ModelSpec::from_hf_config_str("g", &base(extra)).unwrap_err();
+        assert!(err.to_string().contains("not modelled"), "{err}");
+    }
+    let no_types = base("").replace(
+        r#""layer_types": ["sliding_attention", "full_attention"]"#,
+        r#""rms_norm_eps": 1e-6"#,
+    );
+    assert!(!no_types.contains("layer_types"));
+    assert!(ModelSpec::from_hf_config_str("g", &no_types).is_err());
+    // Without attention_k_eq_v, full layers keep num_key_value_heads.
+    let kv = ModelSpec::from_hf_config_str("g", &base(r#", "attention_k_eq_v": false"#)).unwrap();
+    assert_eq!(kv.summary().kv_elements_per_token, 2 * 2 * 64 + 2 * 2 * 128);
+}
+
+/// Nemotron-H config JSON (NVIDIA Nemotron Nano v2 fields; Mamba dims shared by 9B and 12B).
+fn nemotron_h_config(hidden: u32, layers: usize, pattern: &str, inter: u32) -> String {
+    format!(
+        r#"{{
+        "model_type": "nemotron_h", "hidden_size": {hidden}, "vocab_size": 131072,
+        "tie_word_embeddings": false, "num_hidden_layers": {layers},
+        "hybrid_override_pattern": "{pattern}",
+        "num_attention_heads": 40, "num_key_value_heads": 8, "head_dim": 128,
+        "attention_bias": false, "mlp_bias": false, "mlp_hidden_act": "relu2",
+        "intermediate_size": {inter},
+        "mamba_num_heads": 128, "mamba_head_dim": 80, "n_groups": 8, "ssm_state_size": 128,
+        "conv_kernel": 4, "use_conv_bias": true, "mamba_proj_bias": false, "use_bias": false,
+        "chunk_size": 128, "time_step_rank": 256
+    }}"#
+    )
+}
+
+const NEMOTRON_9B_PATTERN: &str = "M-M-M-MM-M-M-M*-M-M-M*-M-M-M-M*-M-M-M-M*-M-MM-M-M-M-M-M-";
+
+fn nemotron_12b_pattern() -> String {
+    "M-M-M-M*-".repeat(6) + "M-M-M-M-"
+}
+
+/// Nemotron-H (Mamba-2 hybrid): exact parameter counts of NVIDIA-Nemotron-Nano-9B-v2 and
+/// -12B-v2 (published safetensors element counts).
+#[test]
+fn nemotron_h_matches_checkpoint_elements() {
+    let cfg9 = nemotron_h_config(4480, 56, NEMOTRON_9B_PATTERN, 15680);
+    let s9 = ModelSpec::from_hf_config_str("nemotron-nano-9b-v2", &cfg9)
+        .unwrap()
+        .summary();
+    assert_eq!(s9.total_params, 8_888_227_328);
+    let p12 = nemotron_12b_pattern();
+    assert_eq!(p12.len(), 62);
+    let cfg12 = nemotron_h_config(5120, 62, &p12, 20480);
+    let s12 = ModelSpec::from_hf_config_str("nemotron-nano-12b-v2", &cfg12)
+        .unwrap()
+        .summary();
+    assert_eq!(s12.total_params, 12_310_001_152);
+    // The pinned 9B config in models/ (see models/README.md) gives the same total.
+    assert_eq!(
+        spec("nemotron-nano-9b-v2").summary().total_params,
+        17_776_454_656 / 2
+    );
+}
+
+/// Issue #19: Mamba-2 state scales with batch, not context; only the 4 attention layers' KV
+/// grows with context.
+#[test]
+fn nemotron_h_state_is_context_independent() {
+    let cfg9 = nemotron_h_config(4480, 56, NEMOTRON_9B_PATTERN, 15680);
+    let m = ModelSpec::from_hf_config_str("n9", &cfg9).unwrap();
+    let s = m.summary();
+    // 27 Mamba layers: heads × head_dim × state SSM, (inner + 2·groups·state) × (kernel − 1) conv.
+    assert_eq!(s.ssm_state_elements, 27 * 128 * 80 * 128);
+    assert_eq!(s.conv_state_elements, 27 * (10240 + 2 * 8 * 128) * 3);
+    // KV per token only from the 4 attention layers.
+    assert_eq!(s.kv_elements_per_token, 4 * 2 * 8 * 128);
+    for g in &m.groups {
+        match g.attention {
+            lamport_core::model::Attention::Mamba2 { .. } => {
+                assert_eq!(g.attention.kv_elements_per_token(), 0);
+                assert_eq!(g.attention.flops_per_context_token(AttnMode::Decode), 0);
+                assert!(g.attention.state_flops_per_token() > 0);
+            }
+            lamport_core::model::Attention::None => {
+                assert_eq!(g.attention.state_elements(), (0, 0));
+                assert_eq!(g.attention.kv_elements_per_token(), 0);
+            }
+            _ => {}
+        }
+        assert!(g.single_norm);
+    }
+    // Per-request memory: state is constant in context, KV linear in it; the whole is linear in
+    // batch.
+    let per_req =
+        |ctx: u64| s.ssm_state_elements + s.conv_state_elements + ctx * s.kv_elements_per_token;
+    assert_eq!(
+        per_req(8192) - per_req(1024),
+        7168 * s.kv_elements_per_token
+    );
+    assert_eq!(
+        8 * per_req(4096),
+        8 * (s.ssm_state_elements + s.conv_state_elements) + 8 * 4096 * s.kv_elements_per_token
+    );
+}
+
+#[test]
+fn nemotron_h_rejects_unmodelled_configs() {
+    let unknown = nemotron_h_config(256, 4, "M-X*", 512);
+    let e = ModelSpec::from_hf_config_str("e", &unknown)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("hybrid_override_pattern"), "{e}");
+    // An 'E' layer needs its MoE fields, and only one routing group is modelled.
+    let moe = nemotron_h_config(256, 4, "M-E*", 512);
+    let e = ModelSpec::from_hf_config_str("e", &moe)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("n_routed_experts"), "{e}");
+    for (key, field) in [
+        (r#""n_group": 2"#, "n_group"),
+        (r#""topk_group": 2"#, "topk_group"),
+        (r#""mlp_bias": true"#, "mlp_bias"),
+    ] {
+        let cfg = NEMOTRON_3_NANO_30B
+            .replace(&format!(r#""{field}": 1"#), key)
+            .replace(&format!(r#""{field}": false"#), key);
+        assert!(cfg.contains(key));
+        let e = ModelSpec::from_hf_config_str("g", &cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(field), "{e}");
+    }
+    let short = nemotron_h_config(256, 5, "M-M*", 512);
+    let e = ModelSpec::from_hf_config_str("s", &short)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("hybrid_override_pattern"), "{e}");
+    let biased = nemotron_h_config(256, 4, "M-M*", 512)
+        .replace(r#""mamba_proj_bias": false"#, r#""mamba_proj_bias": true"#);
+    let e = ModelSpec::from_hf_config_str("b", &biased)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("mamba_proj_bias"), "{e}");
+    let silu = nemotron_h_config(256, 4, "M-M*", 512).replace(
+        r#""mlp_hidden_act": "relu2""#,
+        r#""mlp_hidden_act": "silu""#,
+    );
+    let e = ModelSpec::from_hf_config_str("a", &silu)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("mlp_hidden_act"), "{e}");
+}
+
+#[test]
+fn nemotron_h_relu2_mlp_is_not_gated() {
+    // One '-' layer, h=256, I=512: untied emb + lm_head, final norm, one layer norm, and a
+    // non-gated relu² MLP of up + down = 2·h·I (a gated MLP would be 3·h·I).
+    let relu2 = nemotron_h_config(256, 1, "-", 512);
+    let total = ModelSpec::from_hf_config_str("r", &relu2)
+        .unwrap()
+        .summary()
+        .total_params;
+    assert_eq!(total, 2 * 131_072 * 256 + 256 + 256 + 2 * 256 * 512);
+    // A missing mlp_hidden_act is the transformers default, relu2.
+    let without = relu2.replace(r#""mlp_hidden_act": "relu2","#, "");
+    assert!(!without.contains("mlp_hidden_act"));
+    let total2 = ModelSpec::from_hf_config_str("m", &without)
+        .unwrap()
+        .summary()
+        .total_params;
+    assert_eq!(total, total2);
+}
+
+/// GLM-4 MoE (`glm4_moe`: GLM-4.5, GLM-4.5-Air, GLM-4.6, GLM-4.7) and GLM-4 MoE Lite
+/// (`glm4_moe_lite`: GLM-4.7-Flash). Each checkpoint's `model.safetensors.index.json` `total_size`
+/// reports the total stored element count (matching the Hugging Face safetensors headers: all
+/// tensors BF16 except each MoE and MTP layer's router `e_score_correction_bias` in FP32). As in
+/// DeepSeek-V3, the MTP layer of GLM-4.5, GLM-4.5-Air, GLM-4.7 and GLM-4.7-Flash stores its own
+/// copies of `embed_tokens` and `shared_head.head` (`2 * vocab * hidden`), which serving engines
+/// share with the main model; GLM-4.6 omits those two duplicated tensors in its MTP layer.
+#[test]
+#[allow(clippy::too_many_lines)] // a table of checkpoint cases
+fn glm4_matches_checkpoint_elements() {
+    struct Case {
+        name: &'static str,
+        main_elements: u64,
+        mtp_elements: u64,
+        checkpoint_elements: u64,
+        dense_layers: u32,
+        moe_layers: u32,
+        kv_per_token: u64,
+        expected_active_approx: f64,
+        experts: u64,
+        f32_router_bias_elements: u64,
+    }
+    let cases = [
+        Case {
+            name: "glm-4.5",
+            main_elements: 352_797_829_024,
+            mtp_elements: 3_988_069_792,
+            checkpoint_elements: 358_337_791_296,
+            dense_layers: 3,
+            moe_layers: 89,
+            kv_per_token: 92 * 2 * 8 * 128,
+            expected_active_approx: 32.0e9,
+            experts: 160,
+            f32_router_bias_elements: 90 * 160, // 89 MoE + 1 MTP
+        },
+        Case {
+            name: "glm-4.5-air",
+            main_elements: 106_852_251_264,
+            mtp_elements: 2_375_059_584,
+            checkpoint_elements: 110_468_824_832,
+            dense_layers: 1,
+            moe_layers: 45,
+            kv_per_token: 46 * 2 * 8 * 128,
+            expected_active_approx: 12.0e9,
+            experts: 128,
+            f32_router_bias_elements: 46 * 128, // 45 MoE + 1 MTP
+        },
+        Case {
+            name: "glm-4.7",
+            main_elements: 352_797_829_024,
+            mtp_elements: 3_988_069_792,
+            checkpoint_elements: 358_337_791_296,
+            dense_layers: 3,
+            moe_layers: 89,
+            kv_per_token: 92 * 2 * 8 * 128,
+            expected_active_approx: 32.0e9,
+            experts: 160,
+            f32_router_bias_elements: 90 * 160, // 89 MoE + 1 MTP
+        },
+        Case {
+            name: "glm-4.7-flash",
+            main_elements: 29_943_393_920,
+            mtp_elements: 643_706_176,
+            checkpoint_elements: 31_221_488_576,
+            dense_layers: 1,
+            moe_layers: 46,
+            kv_per_token: 47 * (512 + 64),
+            expected_active_approx: 3.0e9,
+            experts: 64,
+            f32_router_bias_elements: 47 * 64, // 46 MoE + 1 MTP
+        },
+    ];
+    for c in cases {
+        let m = spec(c.name);
+        let s = m.summary();
+        assert!(!m.tied_embeddings, "{}", c.name);
+        assert_eq!(s.total_params, c.main_elements, "{}", c.name);
+        assert_eq!(s.mtp_params, c.mtp_elements, "{}", c.name);
+        let emb_head = 2 * u64::from(m.vocab) * u64::from(m.hidden);
+        assert_eq!(
+            s.total_params + s.mtp_params + emb_head,
+            c.checkpoint_elements,
+            "{}",
+            c.name
+        );
+        assert_eq!(s.layers, c.dense_layers + c.moe_layers, "{}", c.name);
+        assert_eq!(s.kv_elements_per_token, c.kv_per_token, "{}", c.name);
+        assert_eq!(m.groups.len(), 3, "{}", c.name); // dense prefix, MoE, MTP
+        assert_eq!((m.groups[0].start, m.groups[0].end), (0, c.dense_layers));
+        assert_eq!(
+            (m.groups[1].start, m.groups[1].end),
+            (c.dense_layers, c.dense_layers + c.moe_layers)
+        );
+        assert_eq!(m.groups[2].role, LayerRole::Mtp);
+        assert_eq!(
+            (u64::from(c.moe_layers) + 1) * c.experts,
+            c.f32_router_bias_elements,
+            "{}",
+            c.name
+        );
+        // Non-embedding/head active parameters: Z.ai model cards report ~32B (GLM-4.5/4.7),
+        // ~12B (GLM-4.5-Air), and ~3B (GLM-4.7-Flash; exact non-embedding active is 3.26B).
+        let active_no_head = s.active_matmul_params - u64::from(m.vocab) * u64::from(m.hidden);
+        assert!(
+            ((active_no_head as f64) - c.expected_active_approx).abs() / c.expected_active_approx
+                < 0.10,
+            "{}: active_no_head {active_no_head} vs {}",
+            c.name,
+            c.expected_active_approx
+        );
+    }
+
+    // GLM-4.6 (zai-org/GLM-4.6 @ be72194883d968d7923a07e2f61681ea9a2826d1) uses the exact same
+    // architecture as GLM-4.7, but its MTP layer omits duplicate embed_tokens/shared_head.head:
+    // main = 352,797,829,024 (index total_size), main + mtp = 356,785,898,816 (HF safetensors).
+    let glm47 = spec("glm-4.7").summary();
+    assert_eq!(glm47.total_params, 352_797_829_024);
+    assert_eq!(glm47.total_params + glm47.mtp_params, 356_785_898_816);
+}
+
+/// GLM-4 options (`use_qk_norm`, `attention_bias` on QKV only without `o_proj` bias, zero MTP
+/// layers) and invalid config rejections (`top_k > experts`, MLA `attention_bias`).
+#[test]
+fn glm4_options_and_rejections() {
+    let base = |extra: &str| {
+        format!(
+            r#"{{"model_type": "glm4_moe", "hidden_size": 256, "vocab_size": 1000,
+            "num_hidden_layers": 4, "num_attention_heads": 8, "num_key_value_heads": 2,
+            "head_dim": 32, "intermediate_size": 512, "moe_intermediate_size": 128,
+            "n_routed_experts": 8, "n_shared_experts": 1, "num_experts_per_tok": 2,
+            "first_k_dense_replace": 1, "num_nextn_predict_layers": 1{extra}}}"#
+        )
+    };
+    let plain = ModelSpec::from_hf_config_str("p", &base(""))
+        .unwrap()
+        .summary();
+    let qk = ModelSpec::from_hf_config_str("q", &base(r#", "use_qk_norm": true"#))
+        .unwrap()
+        .summary();
+    // QK norm adds 2 * head_dim per decoder layer and per MTP layer.
+    assert_eq!(qk.total_params - plain.total_params, 4 * 2 * 32);
+    assert_eq!(qk.mtp_params - plain.mtp_params, 2 * 32);
+
+    // attention_bias adds Q/K/V biases only: (8 + 2*2) * 32 per layer, no o_proj bias.
+    let biased = ModelSpec::from_hf_config_str("b", &base(r#", "attention_bias": true"#))
+        .unwrap()
+        .summary();
+    assert_eq!(biased.total_params - plain.total_params, 4 * (8 + 4) * 32);
+    assert_eq!(biased.mtp_params - plain.mtp_params, (8 + 4) * 32);
+
+    let no_mtp = ModelSpec::from_hf_config_str(
+        "n",
+        &base("").replace(
+            r#""num_nextn_predict_layers": 1"#,
+            r#""num_nextn_predict_layers": 0"#,
+        ),
+    )
+    .unwrap()
+    .summary();
+    assert_eq!(no_mtp.mtp_params, 0);
+
+    // top_k > experts is refused.
+    let bad_k = base("").replace(
+        r#""num_experts_per_tok": 2"#,
+        r#""num_experts_per_tok": 16"#,
+    );
+    let err = ModelSpec::from_hf_config_str("bad_k", &bad_k)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("num_experts_per_tok"), "{err}");
+
+    // glm4_moe_lite refuses attention_bias: true (MLA biases are not modelled).
+    let bad_mla = r#"{"model_type": "glm4_moe_lite", "hidden_size": 256, "vocab_size": 1000,
+        "num_hidden_layers": 2, "num_attention_heads": 4, "intermediate_size": 512,
+        "moe_intermediate_size": 128, "n_routed_experts": 8, "n_shared_experts": 1,
+        "num_experts_per_tok": 2, "first_k_dense_replace": 1, "q_lora_rank": 64,
+        "kv_lora_rank": 64, "qk_nope_head_dim": 32, "qk_rope_head_dim": 16,
+        "v_head_dim": 32, "attention_bias": true}"#;
+    let err = ModelSpec::from_hf_config_str("bad_mla", bad_mla)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("attention_bias"), "{err}");
+}
+
+/// `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16` at bf77c3174f68ad409e1c2aa60daeb46e32d1c606.
+const NEMOTRON_3_NANO_30B: &str =
+    include_str!("../../../models/nemotron-3-nano-30b-a3b/config.json");
+
+/// Nemotron-H with MoE (`E`) layers: NVIDIA-Nemotron-3-Nano-30B-A3B, 23 Mamba-2, 23 MoE and 6
+/// attention layers. The count is the index's `total_parameters`, 31,577,937,344. The 13
+/// safetensors shard headers hold 2,944 more elements (31,577,940,288): the 23
+/// `e_score_correction_bias` vectors of 128, which the modelling code declares with
+/// `register_buffer`, so they are stored in the checkpoint but are not parameters.
+#[test]
+fn nemotron_h_moe_matches_checkpoint_elements() {
+    let m = ModelSpec::from_hf_config_str("nemotron-3-nano-30b-a3b", NEMOTRON_3_NANO_30B).unwrap();
+    let s = m.summary();
+    // Index `total_parameters`.
+    assert_eq!(s.total_params, 31_577_937_344);
+    // Shard header element sum: the parameters plus the 23 router bias buffers.
+    assert_eq!(s.total_params + 23 * 128, 31_577_940_288);
+    // Hand count per layer kind (h = 2688).
+    let h = 2688_u64;
+    let mamba = h * (2 * 4096 + 2 * 8 * 128 + 64) + 6144 * 4 + 6144 + 3 * 64 + 4096 + 4096 * h + h;
+    let attn = 32 * 128 * h + 2 * (2 * 128 * h) + 32 * 128 * h + h;
+    let moe = 128 * h + 128 * 2 * h * 1856 + 2 * h * 3712 + h;
+    assert_eq!(moe, 1_297_468_032);
+    assert_eq!(
+        s.total_params,
+        2 * 131_072 * h + 23 * mamba + 6 * attn + 23 * moe + h
+    );
+    // KV only from the 6 attention layers; Mamba state from the 23 Mamba-2 layers.
+    assert_eq!(s.kv_elements_per_token, 6 * 2 * 2 * 128);
+    assert_eq!(s.ssm_state_elements, 23 * 64 * 64 * 128);
+    let (mut n_m, mut n_e, mut n_a) = (0, 0, 0);
+    for g in &m.groups {
+        let n = g.end - g.start;
+        match (g.attention, g.ffn) {
+            (lamport_core::model::Attention::Mamba2 { .. }, lamport_core::model::Ffn::None) => {
+                n_m += n;
+            }
+            (
+                lamport_core::model::Attention::None,
+                lamport_core::model::Ffn::Moe {
+                    experts: 128,
+                    top_k: 6,
+                    expert_intermediate: 1856,
+                    shared_intermediate: 3712,
+                    router_bias: false,
+                    gated: false,
+                    ..
+                },
+            ) => n_e += n,
+            (lamport_core::model::Attention::Gqa { .. }, lamport_core::model::Ffn::None) => {
+                n_a += n;
+            }
+            other => panic!("unexpected layer {other:?}"),
+        }
+    }
+    assert_eq!((n_m, n_e, n_a), (23, 23, 6));
+}
+
+/// A non-gated MoE expert is up + down (2·h·I); the default (gated) is 3·h·I, and specs written
+/// before the field existed still load as gated.
+#[test]
+fn moe_gated_defaults_to_true() {
+    let f: lamport_core::model::Ffn = serde_json::from_str(
+        r#"{"kind": "moe", "experts": 4, "top_k": 2, "expert_intermediate": 8,
+            "shared_intermediate": 0, "router_bias": false}"#,
+    )
+    .unwrap();
+    assert_eq!(f.params_per_expert(16), 3 * 16 * 8);
+    assert!(!serde_json::to_string(&f).unwrap().contains("gated"));
+    let lamport_core::model::Ffn::Moe { gated, .. } = f else {
+        panic!()
+    };
+    assert!(gated);
+}
+
+/// The Llama 3.2 draft models (#271) parse to their checkpoints' parameter counts (tied
+/// embeddings counted once).
+#[test]
+fn llama_3_2_drafts_match_their_checkpoints() {
+    assert_eq!(spec("llama-3.2-1b").summary().total_params, 1_235_814_400);
+    assert_eq!(
+        spec("llama-3.2-3b").summary().total_params,
+        6_425_499_648 / 2
+    );
+}
