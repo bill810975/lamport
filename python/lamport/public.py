@@ -283,14 +283,47 @@ def _nominal_bw(m: dict[str, Any], tier: dict[str, Any]) -> float:
     return bw if cap is None else min(bw, float(cap))
 
 
+def _native_fp4_machine(m: Mapping[str, Any]) -> bool:
+    """True when the machine declares a native FP4 compute peak and charges per-layer overhead.
+
+    B200 (Blackwell) and MI355X (CDNA4) list an ``fp4`` peak (or its block-scaled key); dataflow
+    machines force per-layer overhead to zero, so they keep ``c0``. Blackwell's native FP4 Tensor
+    Cores are documented at
+    https://www.nvidia.com/en-us/data-center/technologies/blackwell-architecture/, while CDNA3
+    (MI300X/MI325X) has no FP4 matrix core (AMD ROCm precision support, matrix core support:
+    https://rocm.docs.amd.com/en/docs-7.0.0/reference/precision-support.html) and vLLM's AITER
+    CK MXFP4 MoE kernels require gfx950
+    (https://github.com/vllm-project/vllm/blob/v0.22.0/vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py#L420-L426),
+    so MXFP4 experts dequantise in software there (see ``_software_dequant``).
+    Native FP4 kernels are short, so a per-layer launch/synchronisation residual dominates
+    and transfers with layer count; on software-dequantised machines the per-layer
+    dequantisation time confounds it.
+    """
+    if m.get("cost_kind") == "dataflow":
+        return False
+    peaks = m.get("device", {}).get("compute", {}).get("peak_flops_per_s", {})
+    return any(_UNSCALED_FORMATS.get(k, k) == "fp4" for k in peaks)
+
+
 def space(
     m: dict[str, Any], names: Sequence[str], fixed: Mapping[str, float] | None = None
 ) -> Space:
-    """Fit ``names``; hold ``fixed`` at the given values."""
+    """Fit ``names``; hold ``fixed`` at the given values.
+
+    On a native-FP4 machine, fitting the step-level host overhead ``c0`` fits the per-layer
+    kernel/synchronisation overhead ``layer`` instead so overhead transfers with model depth;
+    machines without native FP4 keep ``c0`` (see ``_native_fp4_machine``).
+    """
     fixed = dict(fixed or {})
-    unknown = (set(names) | set(fixed)) - set(PARAMS)
+    requested = tuple(names)
+    unknown = (set(requested) | set(fixed)) - set(PARAMS)
     if unknown:
         raise ValueError(f"unknown parameters {sorted(unknown)}")
+    if set(requested) & set(fixed):
+        raise ValueError("a parameter can't be both fitted and fixed")
+    names = requested
+    if "c0" in names and "layer" not in names and "layer" not in fixed and _native_fp4_machine(m):
+        names = tuple("layer" if n == "c0" else n for n in names)
     tier = _fast_tier(m)
     level = m["topology"][-1]["level"] if m.get("topology") else None
     eff = m["device"]["compute"]["efficiency"]
@@ -303,8 +336,6 @@ def space(
         "prefill": float(eff["prefill"]),
         "t0": DEFAULT_T0_S,
     }
-    if set(names) & set(fixed):
-        raise ValueError("a parameter can't be both fitted and fixed")
     ordered = tuple(n for n in PARAMS if n in names)
     if "hop" in ordered and level is None:
         raise ValueError(f"{m['name']}: no topology level, so 'hop' can't be fitted")
