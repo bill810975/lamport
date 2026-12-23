@@ -1089,3 +1089,103 @@ fn llama_3_2_drafts_match_their_checkpoints() {
         6_425_499_648 / 2
     );
 }
+
+/// Dory2 (NVIDIA Nemotron-Labs Dory2.0-4B-BF16, revision `main` 2026-12-22): a looped hybrid
+/// with one mixer per layer (Gated DeltaProduct, GQA, or relu² MLP), one norm, a recurrent block
+/// `[n_input_layers, n_input_layers + n_recurrent_layers)` run `n_recurrent_loops` = 4 times per
+/// token, and loop conditioning from `n_input_layers` on. `total_size` is 8,232,405,632 BF16
+/// bytes: all 774 tensors are BF16, so `total_size / 2` = 4,116,202,816 elements, matched
+/// exactly: 52 layers (23 GDP, 6 full attention, 23 relu² MLPs), 38 layer adapters
+/// (`loop_conditioning`), the loop seam (stored once, at layer 14), the loop conditioner and the
+/// adaptive-delta state update, embeddings and LM head, and norms (arrangements verified against
+/// the checkpoint's `model.safetensors.index.json` weight map).
+#[test]
+fn dory2_matches_checkpoint_elements() {
+    use lamport_core::model::{Attention, Ffn};
+    let m = spec("dory2-4b");
+    let s = m.summary();
+    assert_eq!(s.total_params, 8_232_405_632 / 2);
+    assert_eq!(s.mtp_params, 0);
+    assert_eq!(s.layers, 52);
+    assert_eq!(s.layer_passes, 124); // 52 + 3 x 24
+    assert_eq!(s.extra_layer_passes, 72);
+    // One mixer per layer, one norm: 23 GDP, 6 GQA, 23 relu² MLP.
+    let (mut gdp, mut gqa, mut mlp) = (0, 0, 0);
+    for g in &m.groups {
+        match (g.attention, g.ffn, g.extra_norms, g.single_norm) {
+            (Attention::GatedDeltaProduct { .. }, Ffn::None, false, true) => gdp += g.len(),
+            (Attention::Gqa { .. }, Ffn::None, false, true) => gqa += g.len(),
+            (Attention::None, Ffn::Dense { gated: false, .. }, false, true) => mlp += g.len(),
+            other => panic!("unexpected group {other:?}"),
+        }
+    }
+    assert_eq!((gdp, gqa, mlp), (23, 6, 23));
+    // Gated DeltaProduct: 3 Householder steps; 96 value heads x 32, 8 key heads x 64; state
+    // 96 x 64 x 32 per request and per loop (4 loops in layers 14-37), 11,264 convolution
+    // channels x 3; full-attention KV on its 6 layers.
+    // The recurrent block (layers 14-37) holds 11 GDP, 3 full-attention and 10 MLP layers; the
+    // input and output blocks 12 GDP, 3 full-attention and 13 MLP (types at layers 5, 12, 19,
+    // 26, 33, 42 are full attention).
+    let full_passes = 3 + 3 * 4; // 3 full-attention layers in the loop x 4 passes
+    assert_eq!(full_passes, 15);
+    assert_eq!(s.kv_elements_per_token, full_passes * 2 * 8 * 128);
+    let gdp_passes = (23 - 11) + 11 * 4; // 12 outside the loop, 11 in the loop x 4 passes
+    assert_eq!(gdp_passes, 56);
+    assert_eq!(s.ssm_state_elements, gdp_passes * 96 * 64 * 32);
+    assert_eq!(s.conv_state_elements, gdp_passes * 11_264 * 3);
+    // Loop state: first recurrent layer 14, 24 recurrent layers, 4 loops, cond 256, rank 256.
+    let ls = m.loop_state.expect("loop state");
+    assert_eq!((ls.first_layer, ls.last_layer, ls.loops), (14, 38, 4));
+    assert_eq!(
+        (ls.cond_hidden, ls.adapter_rank, ls.max_loops),
+        (256, 256, 4)
+    );
+    assert!(ls.input_mixing);
+    // Loop conditioning: 38 adapters (4,007,168 each) + seam (3,158,016 incl. entry norm) +
+    // global (conditioner + state update 9,640,448) = 165,073,920.
+    assert_eq!(ls.conditioning_params(13, 3072, 52), 0);
+    assert_eq!(ls.conditioning_params(15, 3072, 52), 4_007_168);
+    // At layer 14 the seam adds the four 3072x256 split maps (with biases) plus the entry norm.
+    assert_eq!(
+        ls.conditioning_params(14, 3072, 52),
+        4_007_168 + 3_158_016 + 3072
+    );
+    // Adapter matmuls: 14 output-block layers run once, 24 recurrent-block layers four times;
+    // the seam's 4 maps run with the first recurrent layer's four passes.
+    let per = 3 * 3072 * 256 + 256 * 256 + 2 * 256 * 3072;
+    assert_eq!(
+        ls.conditioning_active_params(3072, 52),
+        14 * per + 24 * 4 * per + 4 * 4 * 3072 * 256
+    );
+    assert_eq!(ls.global_params(3072), 9_640_448);
+    assert_eq!(ls.global_active_params(3072), 3 * 256 * 256 + 3072 * 3072);
+}
+
+/// Dory2 refuses configs that would be mis-modelled: unknown layer types, block sizes that do
+/// not partition the model, or biased projections.
+#[test]
+fn dory2_rejects_unmodelled_options() {
+    let base = include_str!("../../../models/dory2-4b/config.json");
+    assert!(ModelSpec::from_hf_config_str("d", base).is_ok());
+    let bad = |from: &str, to: &str| {
+        assert!(base.contains(from), "{from} not in config");
+        let cfg = base.replace(from, to);
+        assert!(
+            ModelSpec::from_hf_config_str("d", &cfg).is_err(),
+            "expected error for {to}"
+        );
+    };
+    bad(r#""n_input_layers": 14"#, r#""n_input_layers": 13"#);
+    bad(r#""n_recurrent_loops": 4"#, r#""n_recurrent_loops": 0"#);
+    bad(
+        r#""linear_num_householder": 3"#,
+        r#""linear_num_householder": 0"#,
+    );
+    bad("\"linear_attention\",", "\"mamba\",");
+    // A bias flag is rejected (Dory2 projections are not biased).
+    let biased = base.replace(
+        r#""n_input_layers": 14"#,
+        r#""attention_bias": true, "n_input_layers": 14"#,
+    );
+    assert!(ModelSpec::from_hf_config_str("d", &biased).is_err());
+}

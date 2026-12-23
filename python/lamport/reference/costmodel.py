@@ -654,10 +654,11 @@ class CostModel:
         compute_tier = self.mv.tier_order[0]
         bound = self._weights_bound()
         reads: dict[str, float] = {}
+        mult = float(layer.loops)
         for tier, by_cls in self._dense_bytes(layer, plan).items():
             if bound and tier == compute_tier:
                 continue  # in-memory compute: resident weights have no read cost (§4)
-            reads[tier] = reads.get(tier, 0.0) + sum(by_cls.values())
+            reads[tier] = reads.get(tier, 0.0) + mult * sum(by_cls.values())
         pre = float(state.prefill_context) if prefill else None
         kv = kv_read_bytes(
             layer, ctx, pre, fmt_bytes(plan.kv_format), fmt_bytes(plan.states_format)
@@ -836,17 +837,22 @@ class CostModel:
                 )
         n_decode = len(ctx) * (1 + state.spec_k)
         prefill = state.prefill_tokens if t_dev > n_decode else 0
+        passes = layer.loops
         attn = (
-            read_tokens(layer, ctx) * layer.attn_flops_decode
-            + float(np.sum(ctx)) * layer.index_flops
-        ) * (1 + state.spec_k)
+            (
+                read_tokens(layer, ctx) * layer.attn_flops_decode
+                + float(np.sum(ctx)) * layer.index_flops
+            )
+            * (1 + state.spec_k)
+            * passes
+        )
         if prefill:
             n, c0 = prefill, state.prefill_context
-            attn += prefill_pairs(layer, n, c0) * layer.attn_flops_prefill
-            attn += (n * c0 + n * n / 2.0) * layer.index_flops
-        attn += (n_decode + prefill) * layer.state_flops
+            attn += (prefill_pairs(layer, n, c0) * layer.attn_flops_prefill
+                     + (n * c0 + n * n / 2.0) * layer.index_flops) * passes  # fmt: skip
+        attn += (n_decode + prefill) * layer.state_flops * passes
         attn /= plan.tp
-        dense_gemm = 2.0 * t_dev * (mm_params + self.lora_elements(layer, plan))
+        dense_gemm = 2.0 * t_dev * passes * (mm_params + self.lora_elements(layer, plan))
         dec = n_decode / max(t_dev, 1.0)
         attn_peak = min(act_peak, peak)
 
@@ -875,7 +881,7 @@ class CostModel:
             # One all-reduce after the mixer and one after a TP-sharded FFN (none with expert
             # parallelism); a single-mixer hybrid layer (Nemotron-H) has only its own.
             n = int(_has_attention(layer)) + int(_has_ffn(layer) and not ep_moe)
-            total += n * _allreduce(t_dev * h * ab, plan.tp, alpha, beta)
+            total += layer.loops * n * _allreduce(t_dev * h * ab, plan.tp, alpha, beta)
         if ep_moe:
             ep = self._ep_size(plan)
             alpha, beta = mv.level_for(ep)
@@ -900,7 +906,9 @@ class CostModel:
         if t_comp > t_read:
             bottleneck = "compute"
         t_sync = self._sync_time(layer, plan, state, t_dev, t_ep)
-        overhead = 0.0 if self.mv.cost_kind == "dataflow" else self.calib.overhead_layer_s
+        overhead = (
+            0.0 if self.mv.cost_kind == "dataflow" else self.calib.overhead_layer_s * layer.loops
+        )
         t_layer = max(t_read, t_comp) + overhead + t_cold + t_sync
         if t_cold > max(t_read, t_comp):
             bottleneck = "cold_expert"

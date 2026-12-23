@@ -194,3 +194,58 @@ def test_glm4_published_latency_trust_check() -> None:
     abs_errors.sort()
     median_err = abs_errors[len(abs_errors) // 2]
     assert median_err < 0.35, f"median |error| {median_err:.1%} over {len(abs_errors)} points"
+
+
+# One Model to Loop Them All (arXiv:2610.12582, 2026-12-22) measures its 4B hybrid (same 52-layer
+# Gated DeltaProduct / attention / relu2 MLP layout, 14/24/14 partition and loop counts as Dory2)
+# on one H100 80GB with vLLM 0.20.2, BF16, CUDA-graph decode, batch 1, 1024 prompt tokens and 128
+# output tokens (Appendix D.1). The appendix prints ratios to the non-recurrent baseline, no
+# absolute latency: decode 1.36x at 2 loops (Sec. 5.2) and 2.06x at 4 loops (Sec. 4), where the
+# one-loop ELR checkpoint matches the baseline within -0.26%..+0.07% (Appendix D.2); TTFT 1.87x at
+# 3 loops and 2.33x at 4 loops (Sec. 4). The check therefore compares ratios: each loop count's
+# predicted time to the one-loop Dory2 config, against the published ratio.
+DORY2_PUBLISHED_LATENCY_RATIOS = (
+    ("decode", 2, 1.36, "Sec. 5.2 / Appendix D"),
+    ("decode", 4, 2.06, "Sec. 4 / Appendix D"),
+    ("ttft", 3, 1.87, "Sec. 4"),
+    ("ttft", 4, 2.33, "Sec. 4"),
+)
+
+
+def test_dory2_published_latency_trust_check(tmp_path: Path) -> None:
+    """Dory2 4B: predicted full-loop decode and TTFT latency ratios (to one loop) on one H100,
+    batch 1, against the paper's published ratios (Caveats: the appendix times GDP-Hybrid-4B ELR
+    checkpoints without Dory2's loop conditioning, and no absolute latency is published)."""
+    from lamport import _core  # noqa: PLC0415
+
+    mpath = str(ROOT / "machines" / "h100-host.yaml")
+    cfg = json.loads((ROOT / "models" / "dory2-4b" / "config.json").read_text("utf-8"))
+    plan = json.dumps({"tp": 1, "dp": 1, "pp": 1, "weight_format": "bf16", "kv_format": "bf16"})
+    decode_state = json.dumps({"contexts": [1024.0]})
+    ttft_state = json.dumps({"contexts": [1.0], "prefill_tokens": 1024, "prefill_context": 0})
+    costs: dict[tuple[str, int], float] = {}
+    for loops in (1, 2, 3, 4):
+        c = dict(cfg)
+        c["n_recurrent_loops"] = loops
+        path = tmp_path / f"dory2-loops{loops}.json"
+        path.write_text(json.dumps(c), encoding="utf-8")
+        cm = _core.CostModel(str(path), mpath, "{}", None)
+        dec = json.loads(cm.step(plan, decode_state))
+        ttf = json.loads(cm.step(plan, ttft_state))
+        assert dec["feasible"] and ttf["feasible"], loops
+        costs[("decode", loops)] = float(dec["tpot"])
+        costs[("ttft", loops)] = float(ttf["cycle"])
+    abs_errors: list[float] = []
+    for metric, loops, published, section in DORY2_PUBLISHED_LATENCY_RATIOS:
+        ratio = costs[(metric, loops)] / costs[(metric, 1)]
+        rel_err = abs(ratio / published - 1.0)
+        assert rel_err < 0.20, (
+            f"Dory2 {metric} at {loops} loops: predicted {ratio:.3f}x vs published "
+            f"{published:.2f}x ({rel_err:+.1%}, {section})"
+        )
+        abs_errors.append(rel_err)
+    abs_errors.sort()
+    median_err = abs_errors[len(abs_errors) // 2]
+    assert median_err < 0.10, (
+        f"Dory2 median |error| {median_err:.1%} over {len(abs_errors)} published points"
+    )

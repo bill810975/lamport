@@ -23,15 +23,20 @@ from typing import Any, Literal
 import numpy as np
 
 from lamport.reference.model import (
+    DORY2,
     GEMMA,
     MODEL_TYPE_ALIASES,
     NEMOTRON_H,
     QWEN3_HYBRID,
     TIED_BY_DEFAULT,
     _is_moe,
+    conditioning_params,
     gdn_state,
+    gdp_state,
+    global_loop_params,
     is_linear,
     layer_config,
+    loop_passes,
     mamba2_state,
     mtp_layers,
     nemotron_h_pattern,
@@ -83,6 +88,7 @@ class Layer:
     ssm_state: int = 0  # recurrent SSM state per request, elements (Gated DeltaNet, Mamba-2)
     conv_state: int = 0  # short-convolution state per request, elements (costed in BF16)
     state_flops: int = 0  # recurrent FLOPs per token
+    loops: int = 1  # times the layer runs per token (shared block: Dory2)
     # LoRA targets: (in, out, sharding) per targeted linear; sharding "col" (B's output rows
     # split by TP), "kv" (output split by KV heads), "row" (A's input split), "rep" (neither).
     lora: tuple[tuple[int, int, str], ...] = ()
@@ -134,13 +140,13 @@ def kv_read_bytes(
     if prefill_context is not None:
         elems += kv_read_elements(layer, [prefill_context])
         n += 1
-    return elems * kvb + 2.0 * n * state_bytes(layer, sb)
+    return elems * kvb + 2.0 * n * layer.loops * state_bytes(layer, sb)
 
 
 def stored_bytes(layer: Layer, ranks: Sequence[Any], state: Any, kvb: float, sb: float) -> float:
     """KV and state bytes ``layer`` keeps on the busiest DP rank (before the TP share): its
     requests' (windowed) KV and one state each, plus the prefill in progress."""
-    st, kv_tok = state_bytes(layer, sb), layer.kv_elements_per_token * kvb
+    st, kv_tok = layer.loops * state_bytes(layer, sb), layer.kv_elements_per_token * kvb
     busiest = max(eff_tokens(layer, r) * kv_tok + len(r) * st for r in ranks)
     prefill = eff_tokens(layer, [state.prefill_context + state.prefill_tokens]) * kv_tok
     return busiest + (st if state.prefill_tokens > 0 else 0.0) + prefill
@@ -258,6 +264,19 @@ def _attention(
 ) -> tuple[list[Tensor], int, int, int, int]:
     h = c["hidden_size"]
     nh = c["num_attention_heads"]
+    if linear and mt == DORY2:  # Gated DeltaProduct, sharded as Gated DeltaNet
+        kh, vh = c["linear_num_key_heads"], c["linear_num_value_heads"]
+        kd, vd = c["linear_key_head_dim"], c["linear_value_head_dim"]
+        m = c["linear_num_householder"]
+        key_dim, value_dim = kh * kd, vh * vd
+        conv = ((m + 1) * key_dim + m * value_dim) * c["linear_conv_kernel_dim"]
+        gdp = [
+            Tensor("attn_qkv", h * ((m + 1) * (value_dim + key_dim) + (m + 1) * vh), "heads"),
+            Tensor("norm", conv + 2 * vh, "heads"),
+            Tensor("norm", value_dim, "replicate"),
+            Tensor("attn_out", value_dim * h, "heads"),
+        ]
+        return gdp, 0, vh, 0, 0
     if linear:  # Gated DeltaNet: per-head tensors split across TP; the state shards by v-heads
         kh, vh = c["linear_num_key_heads"], c["linear_num_value_heads"]
         kd, vd = c["linear_key_head_dim"], c["linear_value_head_dim"]
@@ -345,7 +364,7 @@ def _ffn(c: dict[str, Any], mt: str, moe: bool) -> tuple[list[Tensor], Moe | Non
     h = c["hidden_size"]
     if not moe:
         i = c["intermediate_size_mlp"] if mt == "llama4" else c["intermediate_size"]
-        mats = 2 if mt == NEMOTRON_H else 3  # Nemotron-H relu²: up and down only
+        mats = 2 if mt in (NEMOTRON_H, DORY2) else 3  # relu²: up and down only
         p = mats * h * i + (((mats - 1) * i + h) if c.get("mlp_bias") else 0)
         return [Tensor("mlp", p, "intermediate")], None
     if mt in ("mixtral", "gpt_oss"):
@@ -393,7 +412,11 @@ def _typed_spans(
         raise ValueError(f"layer_types: {len(types)} entries for {n} layers")
     out: list[tuple[int | None, int | None]] = []
     for t in types:
-        if t == "full_attention" or (t == "linear_attention" and mt in QWEN3_HYBRID):
+        if (
+            t == "full_attention"
+            or (t == "linear_attention" and (mt in QWEN3_HYBRID or mt == DORY2))
+            or (t == "mlp" and mt == DORY2)
+        ):
             out.append((None, None))
         elif t == "sliding_attention":
             out.append((int(c["sliding_window"]), None))
@@ -475,15 +498,49 @@ def _layer(
     linear: bool = False,
 ) -> Layer:
     h = c["hidden_size"]
-    at, kv, kvh, dec, pre = _attention(layer_config(c, mt, i) if not mtp else c, mt, linear)
-    ft, m = _ffn(c, mt, moe)
-    extra = [Tensor("norm", (4 if mt in GEMMA else 2) * h, "replicate")]
+    is_dory2 = mt == DORY2 and not mtp
+    is_mlp = is_dory2 and c["layer_types"][i] == "mlp"
+    at: list[Tensor]
+    if is_mlp:
+        at, kv, kvh, dec, pre = [], 0, 0, 0, 0
+        ft, m = _ffn(c, mt, False)
+    elif is_dory2:
+        at, kv, kvh, dec, pre = _attention(c, mt, linear)
+        ft, m = [], None
+    else:
+        at, kv, kvh, dec, pre = _attention(layer_config(c, mt, i) if not mtp else c, mt, linear)
+        ft, m = _ffn(c, mt, moe)
+    one_norm = mt in (NEMOTRON_H, DORY2)
+    extra = [Tensor("norm", (4 if mt in GEMMA else 1 if one_norm else 2) * h, "replicate")]
     if mtp:
         extra += [Tensor("norm", 3 * h, "replicate"), Tensor("mtp_proj", 2 * h * h, "replicate")]
+    passes = 1 if mtp else loop_passes(c)[i]
+    cond = conditioning_params(c, i) if not mtp else 0
+    if cond:
+        extra = [*extra, Tensor("loop_conditioning", cond, "replicate")]
+    if not mtp and i == 0 and mt == DORY2:
+        gparams, _ = global_loop_params(c)
+        if gparams:
+            extra = [*extra, Tensor("loop_conditioning", gparams, "replicate")]
     ix = _indexer(c)
     if ix is None:
         if not linear:
-            return Layer(i, tuple(at + ft + extra), kv, kvh, dec, pre, m, mtp, window, chunk=chunk)
+            return Layer(i, tuple(at + ft + extra), kv, kvh, dec, pre, m, mtp, window, chunk=chunk,
+                         loops=passes)  # fmt: skip
+        if mt == DORY2:
+            ssm, conv = gdp_state(c)
+            m_hh = c["linear_num_householder"]
+            channels = c["linear_num_key_heads"] * c["linear_key_head_dim"] + m_hh * (
+                c["linear_num_key_heads"] * c["linear_key_head_dim"]
+                + c["linear_num_value_heads"] * c["linear_value_head_dim"]
+            )
+            # Decay applied once (1 FLOP per state element), m Householder steps' key reads
+            # and rank-1 updates (4 each), one query read-out (2), plus the convolution.
+            flops = (1 + 4 * m_hh + 2) * ssm + 2 * channels * c["linear_conv_kernel_dim"]
+            dory_layer = Layer(i, tuple(at + ft + extra), kv, kvh, dec, pre, m, mtp, window,
+                               chunk=chunk, ssm_state=ssm, conv_state=conv,
+                               state_flops=flops, loops=passes)  # fmt: skip
+            return dory_layer
         ssm, conv = gdn_state(c)
         channels = 2 * c["linear_num_key_heads"] * c["linear_key_head_dim"] + (
             c["linear_num_value_heads"] * c["linear_value_head_dim"]
@@ -491,7 +548,7 @@ def _layer(
         # Per state element: decay, delta-rule read-out and rank-1 update, output read-out.
         flops = 7 * ssm + 2 * channels * c["linear_conv_kernel_dim"]
         return Layer(i, tuple(at + ft + extra), kv, kvh, dec, pre, m, mtp, window, chunk=chunk,
-                     ssm_state=ssm, conv_state=conv, state_flops=flops)  # fmt: skip
+                     ssm_state=ssm, conv_state=conv, state_flops=flops, loops=passes)  # fmt: skip
     ih, idim, topk = ix
     return Layer(i, tuple(at + ft + extra), kv, kvh, dec, pre, m, mtp, window,
                  topk=topk, index_kv=idim, index_flops=2 * ih * (idim + 1))  # fmt: skip
@@ -505,6 +562,22 @@ def lora_targets(
     For Nemotron-H, ``attention`` says whether the layer is attention or MLP."""
     if linear:
         return ()
+    if mt == DORY2:
+        # one mixer per layer: attention only on full-attention layers (qkv and o); the relu²
+        # MLP on mlp layers (up and down only). `mlp` is true only on mlp-type layers (set by
+        # the caller); full-attention layers pass `mlp=False` and have attention targets.
+        if mlp:
+            i = c["intermediate_size"]
+            return ((c["hidden_size"], i, "col"), (i, c["hidden_size"], "row"))
+        nh = c["num_attention_heads"]
+        nkv = c.get("num_key_value_heads") or nh
+        d = c.get("head_dim") or c["hidden_size"] // nh
+        return (
+            (c["hidden_size"], nh * d, "col"),
+            (c["hidden_size"], nkv * d, "kv"),
+            (c["hidden_size"], nkv * d, "kv"),
+            (nh * d, c["hidden_size"], "row"),
+        )
     h = c["hidden_size"]
     nh = c["num_attention_heads"]
     out: list[tuple[int, int, str]] = []
@@ -575,7 +648,7 @@ def from_config(name: str, c: dict[str, Any]) -> ModelLayers:
             _layer(c, mt, i, _is_moe(c, mt, i), False, window=sp[i][0], chunk=sp[i][1],
                    linear=is_linear(c, mt, i)),
             lora=lora_targets(layer_config(c, mt, i), mt, is_linear(c, mt, i), _is_moe(c, mt, i),
-                              mlp),
+                              mlp if mt != DORY2 else c["layer_types"][i] == "mlp"),
         )
         for i in range(n)
     )  # fmt: skip

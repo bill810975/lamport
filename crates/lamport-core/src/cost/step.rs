@@ -29,6 +29,7 @@ pub(super) fn class_name(c: TensorClass) -> &'static str {
         TensorClass::Router => "router",
         TensorClass::Norm => "norm",
         TensorClass::MtpProj => "mtp_proj",
+        TensorClass::LoopConditioning => "loop_conditioning",
     }
 }
 
@@ -636,7 +637,7 @@ impl<'a> CostModel<'a> {
     #[allow(clippy::cast_precision_loss)]
     fn stored_bytes_with_load(layer: &Layer, load: &StepLoad, state: &State, plan: &Plan) -> f64 {
         let kv_tok = layer.kv_elements_per_token as f64 * fmt_bytes(plan.kv_format);
-        let st = layer.state_bytes(fmt_bytes(plan.states_format()));
+        let st = f64::from(layer.loops) * layer.state_bytes(fmt_bytes(plan.states_format()));
         let (mut busiest, max_n) = if let Some((c0, r0)) = load.uniform {
             let n = r0 as f64;
             (sum_repeated(layer.eff(c0), r0) * kv_tok + n * st, n)
@@ -694,7 +695,10 @@ impl<'a> CostModel<'a> {
         let requests = req_base + if load.prefill { 1.0 } else { 0.0 };
         ((main * layer.main_kv() as f64 + index * layer.index_kv as f64)
             * fmt_bytes(plan.kv_format)
-            + 2.0 * requests * layer.state_bytes(fmt_bytes(plan.states_format())))
+            + 2.0
+                * requests
+                * f64::from(layer.loops)
+                * layer.state_bytes(fmt_bytes(plan.states_format())))
             * layer.kv_share(plan.tp)
     }
 
@@ -714,7 +718,10 @@ impl<'a> CostModel<'a> {
                 continue;
             }
             #[allow(clippy::cast_precision_loss)]
-            let b = (t.params * t.count) as f64 * layer.shard_factor(t, plan.tp) * wb;
+            let b = (t.params * t.count) as f64
+                * layer.shard_factor(t, plan.tp)
+                * wb
+                * f64::from(layer.loops);
             for (tier, f) in self.fractions_with_lp(plan, class_name(t.class), lp) {
                 dense.add(self.mv.tier_idx(tier)?, b * f);
             }
@@ -844,7 +851,7 @@ impl<'a> CostModel<'a> {
         cache: Option<&mut UniformEmaxCache>,
     ) -> Result<LayerTerms, CostError> {
         #[allow(clippy::cast_precision_loss)]
-        let dense: f64 = layer
+        let dense_stored: f64 = layer
             .tensors
             .iter()
             .filter(|t| t.shard != Shard::Expert)
@@ -854,6 +861,8 @@ impl<'a> CostModel<'a> {
                     * fmt_bytes(plan.weight_format)
             })
             .sum();
+        let loops = f64::from(layer.loops);
+        let dense = dense_stored * loops;
         let kv_read = Self::kv_read_bytes_with_load(layer, load, state, plan);
         let kv_stored = f64::from(plan.groups_in_flight)
             * Self::stored_bytes_with_load(layer, load, state, plan);
@@ -875,7 +884,7 @@ impl<'a> CostModel<'a> {
         let overhead = if self.mv.m.cost_kind == CostKind::Dataflow {
             0.0
         } else {
-            self.calib.overhead_layer_s
+            self.calib.overhead_layer_s * f64::from(layer.loops)
         };
         let t_const = self.sync_time(layer, plan, state, load)? + overhead;
         #[allow(clippy::cast_precision_loss)]
@@ -883,8 +892,8 @@ impl<'a> CostModel<'a> {
         let lora_read = Self::lora_read_bytes(layer, plan, requests);
         let lora_stored = Self::lora_stored_bytes(layer, plan);
         Ok(LayerTerms {
-            read: [dense + lora_read, e_read, kv_read],
-            stored: [dense + lora_stored, e_stored, kv_stored],
+            read: [dense + loops * lora_read, loops * e_read, kv_read],
+            stored: [dense_stored + lora_stored, e_stored, kv_stored],
             t_comp,
             t_const,
         })
@@ -1158,17 +1167,20 @@ impl<'a> CostModel<'a> {
                 ctx.iter().sum::<f64>(),
             )
         };
-        let mut attn =
-            (eff_sum * layer.attn_flops_decode as f64 + ctx_sum * layer.index_flops as f64) * per;
+        let passes = f64::from(layer.loops);
+        let mut attn = (eff_sum * layer.attn_flops_decode as f64
+            + ctx_sum * layer.index_flops as f64)
+            * per
+            * passes;
         if prefill > 0 {
             let (n, c0) = (prefill as f64, state.prefill_context as f64);
-            attn += layer.prefill_pairs(n, c0) * layer.attn_flops_prefill as f64
-                + (n * c0 + n * n / 2.0) * layer.index_flops as f64;
+            attn += (layer.prefill_pairs(n, c0) * layer.attn_flops_prefill as f64
+                + (n * c0 + n * n / 2.0) * layer.index_flops as f64)
+                * passes;
         }
-        attn += (n_decode + prefill as f64) * layer.state_flops as f64;
+        attn += (n_decode + prefill as f64) * layer.state_flops as f64 * passes;
         attn /= f64::from(plan.tp);
-        // LoRA: shrink and expand, 2 FLOPs per element per token.
-        let dense_gemm = 2.0 * load.tokens * (mm + Self::lora_elements(layer, plan));
+        let dense_gemm = 2.0 * load.tokens * passes * (mm + Self::lora_elements(layer, plan));
         let dec = n_decode / load.tokens.max(1.0);
         // Attention multiplies activations (Q) with K/V rather than low-bit weights: run it at
         // the activation format's peak when the device lists it (never faster than GEMM peak).
@@ -1200,7 +1212,8 @@ impl<'a> CostModel<'a> {
             // disaggregation) has only its own.
             let n = f64::from(u8::from(layer.has_attention()))
                 + f64::from(u8::from(layer.has_ffn() && !ep_moe));
-            total += n * allreduce(load.tokens * h * ab, plan.tp, alpha, beta);
+            total +=
+                f64::from(layer.loops) * n * allreduce(load.tokens * h * ab, plan.tp, alpha, beta);
         }
         if ep_moe {
             let ep = Self::ep_size(plan);
@@ -1236,7 +1249,7 @@ impl<'a> CostModel<'a> {
         let overhead = if self.mv.m.cost_kind == CostKind::Dataflow {
             0.0
         } else {
-            self.calib.overhead_layer_s
+            self.calib.overhead_layer_s * f64::from(layer.loops)
         };
         let t_layer = t_read.max(t_comp) + overhead + t_cold + t_sync;
         if t_cold > t_read.max(t_comp) {
@@ -1525,7 +1538,7 @@ impl<'a> CostModel<'a> {
         state: &State,
         load: &StepLoad,
     ) -> Result<LayerTerms, CostError> {
-        let dense: f64 = layer
+        let dense_stored: f64 = layer
             .tensors
             .iter()
             .filter(|t| t.shard != Shard::Expert)
@@ -1535,6 +1548,8 @@ impl<'a> CostModel<'a> {
                     * fmt_bytes(plan.weight_format)
             })
             .sum();
+        let loops = f64::from(layer.loops);
+        let dense = dense_stored * loops;
         let kv_read = Self::kv_read_bytes_with_load(layer, load, state, plan);
         let kv_stored = f64::from(plan.groups_in_flight)
             * Self::stored_bytes_with_load(layer, load, state, plan);
@@ -1555,15 +1570,15 @@ impl<'a> CostModel<'a> {
         let overhead = if self.mv.m.cost_kind == CostKind::Dataflow {
             0.0
         } else {
-            self.calib.overhead_layer_s
+            self.calib.overhead_layer_s * f64::from(layer.loops)
         };
         let t_const = self.sync_time(layer, plan, state, load)? + overhead;
         let requests = load.slow_len() as f64 + if load.prefill { 1.0 } else { 0.0 };
         let lora_read = Self::lora_read_bytes(layer, plan, requests);
         let lora_stored = Self::lora_stored_bytes(layer, plan);
         Ok(LayerTerms {
-            read: [dense + lora_read, e_read, kv_read],
-            stored: [dense + lora_stored, e_stored, kv_stored],
+            read: [dense + loops * lora_read, loops * e_read, kv_read],
+            stored: [dense_stored + lora_stored, e_stored, kv_stored],
             t_comp,
             t_const,
         })
@@ -1959,6 +1974,7 @@ fn same_layer_structure(a: &Layer, b: &Layer) -> bool {
         ssm_state,
         conv_state,
         state_flops,
+        loops,
         lora,
     } = a;
     *tensors == b.tensors
@@ -1975,6 +1991,7 @@ fn same_layer_structure(a: &Layer, b: &Layer) -> bool {
         && *ssm_state == b.ssm_state
         && *conv_state == b.conv_state
         && *state_flops == b.state_flops
+        && *loops == b.loops
         && *lora == b.lora
 }
 
@@ -2179,6 +2196,7 @@ mod tests {
             ssm_state: 0,
             conv_state: 0,
             state_flops: 0,
+            loops: 1,
             lora: LoraDims::default(),
         };
         let inv = Inventory {

@@ -271,6 +271,30 @@ pub fn descriptors(spec: &ModelSpec, facts: &CheckpointFacts) -> Vec<Descriptor>
                 );
                 b.push(gi, &at("linear_attn.out_proj"), Row, &[h], v, none, 0, role);
             }
+            Attention::GatedDeltaProduct {
+                key_heads,
+                value_heads,
+                key_head_dim,
+                value_head_dim,
+                householder_steps,
+                ..
+            } => {
+                let k = u64::from(key_heads) * u64::from(key_head_dim);
+                let v = u64::from(value_heads) * u64::from(value_head_dim);
+                let m = usize::try_from(householder_steps).unwrap_or(0);
+                let hd = Heads {
+                    q: key_heads,
+                    kv: value_heads,
+                };
+                // z, m values, m keys, q, m betas, a (vLLM's `in_proj` output sections).
+                let mut parts = Vec::with_capacity(3 * m + 3);
+                parts.push(v);
+                parts.extend(std::iter::repeat_n(v, m));
+                parts.extend(std::iter::repeat_n(k, m + 1));
+                parts.extend(std::iter::repeat_n(u64::from(value_heads), m + 1));
+                b.push(gi, &at("mixer.in_proj"), Gdn, &parts, h, hd, 0, role);
+                b.push(gi, &at("mixer.out_proj"), Row, &[h], v, none, 0, role);
+            }
             Attention::Mamba2 {
                 heads,
                 head_dim,

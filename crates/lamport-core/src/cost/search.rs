@@ -1449,6 +1449,7 @@ mod tests {
                 ssm_state: 0,
                 conv_state: 0,
                 state_flops: 0,
+                loops: 1,
                 lora: LoraDims::default(),
             })
             .collect();
@@ -1939,6 +1940,7 @@ mod tests {
                 ssm_state: 0,
                 conv_state: 0,
                 state_flops: 0,
+                loops: 1,
                 lora: LoraDims::default(),
             })
             .collect();
