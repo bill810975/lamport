@@ -1,0 +1,85 @@
+schema: machine-v1
+name: l4x8-pcie
+description: "8x NVIDIA L4 24GB GDDR6 (Ada AD104, 72 W, PCIe Gen4 x16) PCIe server"
+cost_kind: layerwise
+device_count: 8
+device:
+  paths:
+    - id: gddr
+      read_bytes_per_s: 300GB/s
+      source:
+        ref: >-
+          NVIDIA L4 GPU Accelerator Product Brief PB-11316-001_v01 (March 2023),
+          Table 2 Memory Specifications, p. 3: "Memory type GDDR6; Memory size
+          24 GB; Memory bus width 192 bits; Peak memory bandwidth 300 GB/sec"
+          (https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/l4/PB-11316-001_v01.pdf);
+          NVIDIA Ada GPU Architecture whitepaper V2.02, Appendix D Table 5, p. 40:
+          "GPU Memory Bandwidth 300 GB/s"; NVIDIA L4 product page Product
+          Specifications: "GPU memory bandwidth 300GB/s"
+          (https://www.nvidia.com/en-us/data-center/l4/).
+        confidence: vendor_doc
+  tiers:
+    - name: gddr
+      kind: gddr
+      path: gddr
+      capacity_bytes: 24GB
+      kv_formats: [bf16, fp8]
+      uses: [weights, kv, scratch]
+      source:
+        ref: >-
+          NVIDIA L4 GPU Accelerator Product Brief PB-11316-001_v01, Table 2
+          Memory Specifications, p. 3: "Memory size 24 GB"; Table 3 Software
+          Specifications, p. 3: "ECC support Enabled (by default)"; NVIDIA Ada
+          GPU Architecture whitepaper V2.02, Appendix D Table 5, p. 40: "GPU
+          Memory 24GB GDDR6 w/ ECC".
+        confidence: vendor_doc
+  compute:
+    peak_flops_per_s:
+      bf16: 121e12
+      fp16: 121e12
+      fp8: 242e12
+      int8: 242e12
+    efficiency:
+      decode: 0.7
+      prefill: 0.75
+      attention: 0.6
+    source:
+      ref: >-
+        NVIDIA Ada GPU Architecture whitepaper V2.02, Appendix D Table 5,
+        pp. 39-40 (compute rows on p. 40): BF16 "121 | 242 TFLOPS", FP16
+        "121 | 242 TFLOPS", FP8 "242 | 485 TFLOPS", INT8 "242 | 485 TOPS";
+        footnote 1: "Effective TOPS / TFLOPS using the new Sparsity Feature".
+        Dense values (left of each pair) are used; the NVIDIA L4 product page
+        footnote states "Shown with sparsity. Specifications are one-half lower
+        without sparsity." Block marked assumed because decode/prefill/attention
+        efficiencies are uncalibrated schema defaults, not L4 measurements.
+      confidence: assumed
+topology:
+  - level: pcie
+    devices: 8
+    bytes_per_s: 32GB/s
+    hop_ns: 13000
+    source:
+      ref: >-
+        PCIe Gen4 x16 link bandwidth 32 GB/s: arXiv:2306.13835 (Computron)
+        section 5 and section 5.1: "each connected to the CPU through a PCIe
+        4.0 x16 link" and "Each CPU-GPU link has a bandwidth of 32 GB/s";
+        arXiv:2403.11421 (FastDecode) Table 3 footnote: "Calculated using
+        32 GB/s PCIe 4.0 x16". Hop latency 13 us: arXiv:1903.04611v1 section
+        3.1.1: "PCIe access to the opposite GPU, which is about 13us", measured
+        on the paper's RTX 2080 dual-GPU PCIe 3.0 SLI platform.
+      confidence: paper
+capabilities:
+  hal_level: 0
+  decode_from_host: false
+vendor_rules:
+  - rule: "vLLM tensor parallel = 1, KV in GPU memory (common practice)"
+    source: "vLLM documentation and common deployments"
+source:
+  ref: >-
+    NVIDIA L4 GPU Accelerator Product Brief PB-11316-001_v01 (March 2023),
+    NVIDIA Ada GPU Architecture whitepaper V2.02 Appendix D Table 5, NVIDIA L4
+    product page (https://www.nvidia.com/en-us/data-center/l4/),
+    arXiv:2306.13835 and arXiv:2403.11421 (PCIe 4.0 x16 32 GB/s), and
+    arXiv:1903.04611v1 (13 us PCIe access latency).
+  confidence: paper
