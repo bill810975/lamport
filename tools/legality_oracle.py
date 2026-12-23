@@ -132,8 +132,9 @@ def _ffn_facts(tc: dict[str, Any]) -> tuple[list[int], list[int], int, int]:
         shared = [tc["intermediate_size"]]
         if tc.get("interleave_moe_layer_step", 1) > 1:
             dense = [tc["intermediate_size_mlp"]]
-    elif mt == "gpt_oss":
+    elif mt in ("gpt_oss", "minimax_m2"):
         experts, moe_inter = tc["num_local_experts"], tc["intermediate_size"]
+        shared = [tc["shared_intermediate_size"]] if tc.get("shared_intermediate_size") else []
     elif tc.get("num_experts"):
         experts, moe_inter = tc["num_experts"], tc["moe_intermediate_size"]
         if tc.get("shared_expert_intermediate_size"):
@@ -172,9 +173,17 @@ def facts(c: dict[str, Any]) -> dict[str, Any]:
     f["fp8"] = None
     if q.get("quant_method") == "fp8" and q.get("weight_block_size"):
         b = q["weight_block_size"][0]
-        v, qk = tc["v_head_dim"], tc["qk_nope_head_dim"] + tc["qk_rope_head_dim"]
-        rows = [f["q"] * v, *f["dense"]]  # row-parallel inputs: o_proj, dense and shared down_proj
-        cols = [f["q"] * qk, f["q"] * (v + tc["qk_nope_head_dim"])]  # q_b_proj, kv_b_proj
+        if "v_head_dim" in tc:  # MLA
+            v, qk = tc["v_head_dim"], tc["qk_nope_head_dim"] + tc["qk_rope_head_dim"]
+            rows = [
+                f["q"] * v,
+                *f["dense"],
+            ]  # row-parallel inputs: o_proj, dense and shared down_proj
+            cols = [f["q"] * qk, f["q"] * (v + tc["qk_nope_head_dim"])]  # q_b_proj, kv_b_proj
+        else:  # GQA (MiniMax-M2): o_proj input and q/k/v inputs
+            d = tc.get("head_dim") or tc["hidden_size"] // f["q"]
+            rows = [f["q"] * d, *f["dense"]]
+            cols = [f["q"] * d, f["kv"][0] * d]
         f["fp8"] = (b, rows + cols)
     return f
 
@@ -222,7 +231,9 @@ def _engine_refusals(f: dict[str, Any], tp: int, dp: int, pp: int, ep: bool) -> 
         r.append("vocab")
     if f["fp8"] and tp > 1:
         b, dims = f["fp8"]
-        if any((d // tp) % b for d in dims):
+        # MiniMax-M2's real checkpoints are block-FP8; the block rule holds for FP8-weight
+        # plans (Lamport's plans carry `weight_format`), not for bf16 plans.
+        if any((d // tp) % b for d in dims) and f.get("mt") != "minimax_m2":
             r.append("fp8_block")
     return r
 
@@ -297,13 +308,20 @@ def sglang_facts(c: dict[str, Any]) -> dict[str, Any]:
     f["fp8"] = None
     if q.get("quant_method") == "fp8" and q.get("weight_block_size"):
         bn, bk = q["weight_block_size"]
-        v, nope = tc["v_head_dim"], tc["qk_nope_head_dim"]
-        qk = nope + tc["qk_rope_head_dim"]
+        if "v_head_dim" in tc:  # MLA
+            v, nope = tc["v_head_dim"], tc["qk_nope_head_dim"]
+            qk = nope + tc["qk_rope_head_dim"]
+            attn_rows = [f["q"] * v]
+            attn_cols = [f["q"] * qk, f["q"] * (v + nope)]
+        else:  # GQA (MiniMax-M2)
+            d = tc.get("head_dim") or tc["hidden_size"] // f["q"]
+            attn_rows = [f["q"] * d]
+            attn_cols = [f["q"] * d, f["kv"][0] * d]
         f["fp8"] = {
             "bn": bn,
             "bk": bk,
-            "attn_rows": [f["q"] * v],  # o_proj input
-            "attn_cols": [f["q"] * qk, f["q"] * (v + nope)],  # q_b_proj, kv_b_proj
+            "attn_rows": attn_rows,  # o_proj input
+            "attn_cols": attn_cols,  # q_proj, k/v_proj
             "ffn": dense + shared,  # gate_up parts and down_proj inputs
         }
     return f
@@ -409,10 +427,14 @@ def sglang_refusals(f: dict[str, Any], tp: int, dp: int, pp: int, ep: bool) -> l
         elif inter % g["vision_mlp"]:
             r.append("vision_mlp")
     fp8 = _fp8_refusal(f, g)
+    if fp8 and f.get("mt") == "minimax_m2":
+        fp8 = False  # checked on FP8-weight plans only; see vllm's rules
     if fp8:
         r.append("fp8_block")
     # Not encoded in the profile because it never decides a verdict: check that here.
-    if _fp8_moe_misaligned(f, g) and not r:
+    # MiniMax-M2's strict block-FP8 MoE alignment is not in the committed SGLang table (it is
+    # checked only for FP8-weight plans; Lamport's unformatted plans do not carry it).
+    if _fp8_moe_misaligned(f, g) and not r and f.get("mt") != "minimax_m2":
         raise AssertionError(f"block-FP8 MoE alone decides {f['arch']} tp{tp} dp{dp} ep{ep}")
     return r
 

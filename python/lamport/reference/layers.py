@@ -311,6 +311,9 @@ def _attention(
         mt == "glm4_moe" and c.get("use_qk_norm", False)
     ):  # not Llama 4
         t.append(Tensor("norm", 2 * d, "replicate"))
+    if mt == "minimax_m2" and c.get("use_qk_norm", False):
+        # q_norm and k_norm: one RMSNorm over the query width and one over the key width.
+        t.append(Tensor("norm", (nh + nkv) * d, "replicate"))
     if mt == "gpt_oss":
         t.insert(0, Tensor("norm", nh, "replicate"))  # attention sinks
     return t, 2 * nkv * d, nkv, 4 * nh * d, 4 * nh * d
@@ -348,7 +351,10 @@ def _ffn(c: dict[str, Any], mt: str, moe: bool) -> tuple[list[Tensor], Moe | Non
         mats = 2 if mt == NEMOTRON_H else 3  # Nemotron-H relu²: up and down only
         p = mats * h * i + (((mats - 1) * i + h) if c.get("mlp_bias") else 0)
         return [Tensor("mlp", p, "intermediate")], None
-    if mt in ("mixtral", "gpt_oss"):
+    if mt == "minimax_m2":
+        e, ie = c["num_local_experts"], c["intermediate_size"]
+        shared = c.get("shared_intermediate_size") or 0
+    elif mt in ("mixtral", "gpt_oss"):
         e, ie, shared = c["num_local_experts"], c["intermediate_size"], 0
     elif mt == "llama4":
         e, ie = c["num_local_experts"], c["intermediate_size"]
@@ -370,7 +376,9 @@ def _ffn(c: dict[str, Any], mt: str, moe: bool) -> tuple[list[Tensor], Moe | Non
     t = [Tensor("expert", per, "expert", count=e), Tensor("router", h * e, "replicate")]
     # Nemotron-H's router bias is a buffer, not a parameter: left out, as in the Rust adapter.
     if mt != NEMOTRON_H and (
-        c.get("topk_method") == "noaux_tc" or mt in ("gpt_oss", "glm4_moe", "glm4_moe_lite")
+        c.get("topk_method") == "noaux_tc"
+        or mt in ("gpt_oss", "glm4_moe", "glm4_moe_lite")
+        or (mt == "minimax_m2" and c.get("use_routing_bias", False))
     ):
         # Per-expert score bias: a vector, not a matmul (counted with norms for compute).
         t.append(Tensor("norm", e, "replicate"))

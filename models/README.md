@@ -43,6 +43,7 @@ without network access. Each directory name is the model name used by Lamport.
 | `glm-4.5-air` | `zai-org/GLM-4.5-Air` (`glm4_moe`; 46 layers: 1 dense + 45 MoE with 128 routed + 1 shared expert, QKV bias, no QK norm, 1 MTP layer) | `a24ceef6ce4f3536971efe9b778bdaa1bab18daa` | 110,468,824,832 (elements) |
 | `glm-4.7` | `zai-org/GLM-4.7` (`glm4_moe`; GLM-4.5 architecture at 202,752 context, 1 MTP layer) | `602d01efcdd332c5238ca4bcede555defbe83eb7` | 358,337,791,296 (elements) |
 | `glm-4.7-flash` | `zai-org/GLM-4.7-Flash` (`glm4_moe_lite`; MLA with 20 query heads, 47 layers: 1 dense + 46 MoE with 64 routed + 1 shared expert, 1 MTP layer) | `7dd20894a642a0aa287e9827cb1a1f7f91386b67` | 31,221,488,576 (elements) |
+| `minimax-m2.5` | `MiniMaxAI/MiniMax-M2.5` (`minimax_m2`; GQA 48 q / 8 kv heads of 128 with full-width RMSNorm on q and k, 62 MoE layers of 256 FP8 experts (intermediate 1536, top 8), FP32 router with `e_score_correction_bias`, BF16 embed/head) | `36f171c15db66576b4b40a4011eb77fe9ac770c2` | 230,121,630,720 (dtype-aware tensor bytes; 228,689,764,864 parameters, see below) |
 
 For Qwen3-0.6B-Base the [single file](https://huggingface.co/Qwen/Qwen3-0.6B-Base/blob/da87bfb608c14b7cf20ba1ce41287e8de496c0cd/model.safetensors)
 holds 310 BF16 tensors. Their byte ranges sum to 1,192,135,096 file bytes less the 8-byte
@@ -53,6 +54,18 @@ each revision's `model.safetensors.index.json`. The tests in
 Gemma 4's full-attention layers (`attention_k_eq_v`) ship no value projection: the key is reused as the value. vLLM loads the key weights into both halves of its fused QKV projection and caches K and V separately (`vllm/model_executor/models/gemma4.py`), so Lamport costs those layers as ordinary GQA, counting the duplicated projection (110,100,480 elements for 31B, 14,417,920 for 26B-A4B, 15,728,640 for 12B) and both halves of the cache. The checkpoints also store one `layer_scalar` per layer. With those two terms the language model matches the safetensors headers to the element; the vision tower and multimodal embedders (575,743,536 elements for 31B, 572,794,416 for 26B-A4B, 52,379,904 for 12B) are not modelled.
 
 The GLM-4 MoE checkpoints (`glm4_moe` and `glm4_moe_lite`) report element counts in `model.safetensors.index.json` `total_size` (matching the Hugging Face safetensors totals: all tensors BF16 except each MoE and MTP layer's router `e_score_correction_bias` in FP32). As in DeepSeek-V3, the MTP layer stores its own copies of `embed_tokens` and `shared_head.head` (`2 × vocab × hidden`) that serving engines share with the main model; adding those to `total_params + mtp_params` matches every checkpoint to 0 elements.
+
+MiniMax-M2.5 (`minimax_m2`) is an FP8 block-quantized checkpoint (`weight_block_size` 128x128).
+The Hugging Face safetensors metadata counts 227,410,968,576 F8_E4M3 elements (attention q/k/v/o
+and 256 routed experts per layer), 1,230,021,632 BF16 elements (embedding, head, q_norm 6144,
+k_norm 1024, two layernorms and the final norm) and 48,774,656 F32 elements (router gate and
+`e_score_correction_bias`), for 228,689,764,864 parameters. The 125 shards also hold 13,880,064
+F32 per-block scales (`weight_scale_inv`), giving 230,121,630,720 bytes of tensor data; the
+index's `metadata.total_size` (466,083,044,352 bytes) is larger than the shard data, and M2 and
+M2.1 show the same discrepancy, so the model test checks the dtype-aware safetensors parameter
+total and byte tally. The published MiniMax-M2.5 modeling code has no per-expert norms (each
+expert is `w1`, `w2`, `w3` only), and the config's MTP fields have no tensors in the checkpoint
+index.
 
 The config files are model metadata only (no weights). The models themselves are under their own
 licences (Llama 3.1 and Llama 4 Community Licenses, the Gemma Terms of Use, Apache-2.0 for Qwen3, Mistral and gpt-oss, the DeepSeek model licence, a modified MIT licence for Kimi-K2, the NVIDIA Open Model License for Nemotron Nano v2, MIT for GLM-4.5/4.7).

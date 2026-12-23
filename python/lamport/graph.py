@@ -31,18 +31,19 @@ pools, the links between them, and what each pool may run.
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from lamport import _core, disagg, machine, public, sizing
+from lamport import _core, disagg, machine, public, simulate, sizing
 
 # Rates within this relative band are equal when choosing between graphs (the LP's rate
 # carries the solver's rounding).
@@ -180,6 +181,7 @@ class PoolSpec:
     calibration_note: str | None = None  # a public calibration's measured accuracy
     formats: Mapping[str, str] | None = None  # overrides of the command's formats
     limited: bool = True  # ``count`` is what can be had (a record's ``available``)
+    engines: tuple[str, ...] = ()  # engines its machines run (launch settings in records)
 
 
 @dataclass(frozen=True)
@@ -221,10 +223,13 @@ def _number(v: Any, where: str) -> float:
     return float(v)
 
 
+ENGINES = ("vllm", "sglang")  # engines Lamport writes launch settings for
+
+
 def _pool_spec(i: int, raw: Any, base: Path) -> PoolSpec:
     where = f"pools[{i}]"
     raw = _fields(raw, where, ("id", "machine", "count"),
-                  ("serves", "prices", "calibration", "formats"))  # fmt: skip
+                  ("serves", "prices", "calibration", "formats", "engines"))  # fmt: skip
     pid, count = raw["id"], raw["count"]
     if not isinstance(pid, str) or not pid:
         raise ValueError(f"{where}.id must be a name")
@@ -250,8 +255,13 @@ def _pool_spec(i: int, raw: Any, base: Path) -> PoolSpec:
         else:
             cal = os.path.normpath(base / str(cal))
     formats = _fields(raw.get("formats", {}), f"{where}.formats", (), tuple(_FORMATS))
+    engines = raw.get("engines", [])
+    if not (isinstance(engines, list) and set(engines) <= set(ENGINES)
+            and len(set(engines)) == len(engines)):  # fmt: skip
+        raise ValueError(f"{where}.engines must list some of {', '.join(ENGINES)}, each once")
     return PoolSpec(pid, path, count, tuple(k for k in KINDS if k in serves), prices, cal,
-                    note, {_FORMATS[k]: str(v) for k, v in formats.items()})  # fmt: skip
+                    note, {_FORMATS[k]: str(v) for k, v in formats.items()},
+                    engines=tuple(engines))  # fmt: skip
 
 
 def _link_spec(i: int, raw: Any, ids: list[str]) -> LinkSpec:
@@ -320,11 +330,13 @@ class GraphSizer:
 
     def __init__(self, path: str | Path, model: str | Path, workload: str | Path, *,
                  formats: dict[str, Any] | None = None, workers: int | None = None,
-                 **kwargs: Any) -> None:  # fmt: skip
+                 engines: tuple[str, ...] = (), **kwargs: Any) -> None:  # fmt: skip
         """``formats``: the command's; a pool's ``formats`` override them. ``workers``: plan
         searches run at once while sizing (default: the CPU count; 1 runs them in turn).
+        ``engines``: launch settings in records for every pool without its own ``engines``.
         ``kwargs`` are ``Sizer``'s (targets, chunk, budget, max_model_len, speculative)."""
         self.path = Path(path)
+        self.engines = tuple(engines)
         self.workers = workers or os.cpu_count() or 1
         self.pools, self.links = load(path)
         base = formats or {"weight_format": "bf16", "kv_format": "bf16"}
@@ -363,6 +375,7 @@ class GraphSizer:
                                hs.handoff)]  # fmt: skip
         self.sizers = {"prefill": hs.prefill_alone, "decode": hs.decode}
         self.workers = os.cpu_count() or 1
+        self.engines = ()
         self._options = None
         self.fixed_costs = None
         self.pairs = {("prefill", "decode"): hs}
@@ -548,12 +561,113 @@ class GraphSizer:
         configuration chosen (two for prefill and decode inside one machine), each filling
         whole machines in configuration order, and a KV link from each prefill role to the
         decode role it hands off to. Links over one graph link share it as a ``fabric``.
-        Plan only: no launch settings. None if no deployment serves the target."""
+        Roles on pools with engines (``engines_for``) carry launch settings, one launch per
+        machine (#321); other roles are plan-only. None if no deployment serves the target."""
         got = self._solve(target_requests_per_s, exact)
         if got is None:
             return None
         sol, costs, currency = got
         return _Record(self, costs, currency).build(sol)
+
+    def engines_for(self, pool: str) -> tuple[str, ...]:
+        """Engines a pool's machines run: its own, else the command's."""
+        spec = next(p for p in self.pools if p.id == pool)
+        return spec.engines or self.engines
+
+    def raw(self, target_requests_per_s: float | None = None, *,
+            exact: bool = False) -> dict[str, Any] | None:  # fmt: skip
+        """The outer solve's raw solution (``instances``' input), or None."""
+        got = self._solve(target_requests_per_s, exact)
+        return None if got is None else got[0]
+
+    def instances(self, sol: dict[str, Any]) -> list[simulate.Instance]:
+        """A raw solution's simulator instances (decision 0018, step 7): every instance it
+        runs, each on its own pool's cost model. A prefill instance hands its KV to its
+        configuration's decode instances over a queued link (its pool pair's per-device
+        rate at each end, and the graph link's ``bytes_per_s`` as a fabric shared by every
+        prefill configuration crossing it that way); prefill and decode inside one machine
+        hand off within that machine, by delay, as ``pd --simulate`` does. Routing picks the
+        instance that would drain its outstanding work soonest at its rated speed."""
+        opts = self.options()
+        if not hasattr(self, "_steps"):
+            self._steps: dict[str, simulate.StepTime] = {}
+        for p in self.pools:
+            self._steps.setdefault(p.id, simulate.cached(self.sizers[p.id].cm.step_time))
+        fabrics: dict[tuple[str, str], simulate.Fabric] = {}
+        for x in self.links:
+            if x.bytes_per_s is not None:
+                for way in dict.fromkeys([x.between, x.between[::-1]]):
+                    fabrics[way] = simulate.Fabric(x.bytes_per_s)
+        decode: dict[int, list[simulate.Instance]] = {}
+        out: list[simulate.Instance] = []
+        for ch in sol["chosen"]:  # configuration order: decode targets before prefill
+            k, o = ch["config"], opts[ch["config"]]
+            s, step = self.sizers[o.pool], self._steps[o.pool]
+            pm, om = s.len.prompt_mean, s.len.output_mean
+            if o.kind == "decode":
+                assert o.detail.batch is not None
+                plan = json.dumps(_plan(s.decode_plan(o.devices, o.detail.batch)))
+                decode[k] = [simulate.Instance("decode", plan, o.detail.batch, 0, step_time=step,
+                                               devices=o.devices, speed=o.rate * om)
+                             for _ in range(ch["instances"])]  # fmt: skip
+                out += decode[k]
+            elif o.kind == "colocated":
+                pl = o.detail.pools["colocated"]
+                assert pl.batch is not None
+                plan = json.dumps(_plan(s.decode_plan(pl.devices, pl.batch)))
+                out += [simulate.Instance("colocated", plan, pl.batch, s.budget, step_time=step,
+                                          devices=o.devices, speed=o.rate * (pm + om))
+                        for _ in range(ch["instances"])]  # fmt: skip
+            elif o.kind == "disaggregated":
+                out += self._in_machine(o, ch["machines"], step)
+            else:
+                assert o.to is not None
+                t = opts[o.to]
+                out += [simulate.Instance("prefill", json.dumps(_plan(s.prefill_plan(o.devices))),
+                                          1, s.chunk, step_time=step, devices=o.devices,
+                                          link=self._sim_link(o, t, fabrics.get((o.pool, t.pool))),
+                                          targets=decode[o.to], speed=o.rate * pm)
+                        for _ in range(ch["instances"])]  # fmt: skip
+        return out
+
+    def _in_machine(self, o: Option, machines: int,
+                    step: simulate.StepTime) -> list[simulate.Instance]:  # fmt: skip
+        """Each machine's own prefill and decode instances; prefill hands off within it."""
+        s, lay = self.sizers[o.pool], o.detail
+        pre, dec = lay.pools["prefill"], lay.pools["decode"]
+        assert dec.batch is not None
+        pp = json.dumps(_plan(s.prefill_plan(pre.devices)))
+        dp = json.dumps(_plan(s.decode_plan(dec.devices, dec.batch)))
+        out: list[simulate.Instance] = []
+        for _ in range(machines):
+            ds = [simulate.Instance("decode", dp, dec.batch, 0, step_time=step,
+                                    devices=dec.devices, speed=dec.rate * s.len.output_mean)
+                  for _ in range(lay.instances["decode"])]  # fmt: skip
+            out += [simulate.Instance("prefill", pp, 1, s.chunk, step_time=step,
+                                      devices=pre.devices, targets=ds,
+                                      transfer_s=functools.partial(s.transfer_s, p=pre.devices,
+                                                                   d=dec.devices),
+                                      speed=pre.rate * s.len.prompt_mean)
+                    for _ in range(lay.instances["prefill"])]  # fmt: skip
+            out += ds
+        return out
+
+    def _sim_link(self, o: Option, t: Option, fabric: simulate.Fabric | None) -> simulate.Link:
+        """Prefill configuration ``o``'s queued link to decode configuration ``t``."""
+        hs = self.pairs[(o.pool, t.pool)]
+        s = hs.prefill
+        plan = _plan(s.prefill_plan(o.devices))
+        pre_s: dict[int, float] = {}
+
+        def wire(prompt: int) -> simulate.Wire:
+            if not s.handoff.layerwise:
+                return s.wire(prompt, o.devices, t.devices)
+            key = -(-prompt // 128) * 128
+            if key not in pre_s:
+                pre_s[key] = disagg.prefill_time(s.cm, plan, key, s.chunk, images=s.images)[0]
+            return s.wire(prompt, o.devices, t.devices, pre_s[key])
+
+        return simulate.Link(s._link_bytes_per_s(), wire, fabric)
 
     def read(self, sol: dict[str, Any]) -> dict[str, Any]:
         """A solution in the graph file's terms: per pool, its machines in use and what runs on
@@ -613,6 +727,11 @@ class GraphSizer:
         }  # fmt: skip
 
 
+def _plan(got: tuple[dict[str, Any], dict[str, Any]] | None) -> dict[str, Any]:
+    assert got is not None
+    return got[1]
+
+
 def _plural(n: int, word: str) -> str:
     return f"{n} {word}{'' if n == 1 else 's'}"
 
@@ -657,6 +776,39 @@ def _solution_lines(sol: dict[str, Any], currency: str | None = None) -> list[st
     return lines
 
 
+def simulate_solution(gs: GraphSizer, sol: dict[str, Any], *, requests: int = 1500, seed: int = 0,
+                      iterations: int = 7) -> dict[str, Any]:  # fmt: skip
+    """Check a raw solution by simulation, as ``pd --simulate`` checks one machine's layout
+    (#321): every instance it runs, each on its own pool's cost model, prefill handing off over
+    the queued links (``GraphSizer.instances``). Its metrics at the solve's rate, and the
+    highest simulated rate (bisection up to twice that) at which mean TTFT and mean TPOT meet
+    the targets and the queue stays stable."""
+    s = next(iter(gs.sizers.values()))
+    step = simulate.cached(s.cm.step_time)
+
+    def run(rate: float) -> simulate.SimResult:
+        reqs = simulate.arrivals(str(s.workload), rate, requests, seed=seed,
+                                 max_model_len=s.max_model_len, images=s.images)  # fmt: skip
+        return simulate.simulate(step, gs.instances(sol), reqs, ttft_target_s=s.ttft,
+                                 tpot_target_s=s.tpot)  # fmt: skip
+
+    def ok(r: simulate.SimResult) -> bool:
+        # A rejected request (too long for an instance's KV) is an infinite TTFT: the mean fails.
+        return r.stable and not r.rejected and r.ttft["mean"] <= s.ttft and (
+            s.tpot is None or r.tpot["mean"] <= s.tpot)  # fmt: skip
+
+    analytic = sol["requests_per_s"]
+    at = run(analytic)
+    lo, hi = 0.0, 2.0 * analytic
+    for _ in range(iterations):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if ok(run(mid)) else (lo, mid)
+    return {"analytic_requests_per_s": analytic, "simulated_requests_per_s": lo,
+            "ratio": lo / analytic if analytic > 0 else None,
+            "at_analytic_rate": asdict(at), "requests": requests, "seed": seed,
+            "links": "queued: per-device lanes, the graph link as a fabric"}  # fmt: skip
+
+
 def report(r: dict[str, Any]) -> str:
     """Plain-text summary of ``pd --deployment-graph``."""
     out = [f"deployment graph {r['graph']}: {len(r['pools'])} pools, {len(r['links'])} links"]
@@ -675,6 +827,13 @@ def report(r: dict[str, Any]) -> str:
         else:
             first, *rest = _solution_lines(sol, r.get("currency"))
             out += [f"cheapest at {row['requests_per_s']:g} req/s: {first}", *rest]
+    if (sim := r.get("simulation")) is not None:
+        at = sim["at_analytic_rate"]
+        out.append(f"simulated ({sim['requests']} requests, KV links queued): "
+                   f"{sim['simulated_requests_per_s']:.2f} req/s meets the mean targets "
+                   f"({sim['ratio']:.2f}x the solve's {sim['analytic_requests_per_s']:.2f}); at "
+                   f"the solve's rate mean TTFT {at['ttft']['mean'] * 1e3:.0f} ms, mean TPOT "
+                   f"{at['tpot']['mean'] * 1e3:.1f} ms")  # fmt: skip
     return "\n".join(out)
 
 
@@ -743,8 +902,14 @@ class _Record:
         self.chosen: list[dict[str, Any]] = []  # the solution's configurations in use
 
     def _role(self, name: str, kind: str, pool: str, pl: disagg.Pool, *, instances: int,
-              machine: int, per_machine: int, first: int) -> None:  # fmt: skip
+              machine: int, per_machine: int, first: int, machines: int = 1) -> None:  # fmt: skip
+        """A role on ``machines`` machines from ``machine``. With engines (#321), each machine
+        runs one launch of ``per_machine`` instances, so a role on several machines fills
+        them: more instances than the solve needs, never fewer."""
         s = self.gs.sizers[pool]
+        engines = self.gs.engines_for(pool)
+        if engines and machines > 1:
+            instances = machines * per_machine
         if kind == "prefill":
             ir = disagg._ir(s.prefill_plan(pl.devices))
         else:
@@ -760,6 +925,19 @@ class _Record:
             role["batch"] = pl.batch
         if kind in ("prefill", "colocated"):
             role["prefill_tokens_per_s"] = s.prefill_tokens_per_s(pl.devices)
+        if engines:
+            if kind == "prefill":
+                state = s.chunk_state()
+            else:
+                assert pl.batch is not None
+                state = s.batch_state(pl.batch)
+            opts: dict[str, Any] = {"instances": per_machine if machines > 1 else instances,
+                                    "first_device": first}  # fmt: skip
+            if kind != "colocated":
+                opts.update(role=kind, port=disagg.PORTS[kind])
+            if kind == "prefill":
+                opts["prefill_chunk"] = s.chunk
+            role["launch"] = s._launch(state, pl.devices, opts, engines=engines)
         self.roles.append(role)
 
     def _add(self, k: int, ch: dict[str, Any]) -> None:
@@ -774,9 +952,9 @@ class _Record:
             a, b = f"prefill-{o.pool}-in-machine", f"decode-{o.pool}-in-machine"
             k_m = ch["machines"]
             self._role(a, "prefill", o.pool, pre, instances=n_p * k_m, machine=first,
-                       per_machine=n_p, first=0)  # fmt: skip
+                       per_machine=n_p, first=0, machines=k_m)  # fmt: skip
             self._role(b, "decode", o.pool, dec, instances=n_d * k_m, machine=first,
-                       per_machine=n_d, first=n_p * pre.devices)  # fmt: skip
+                       per_machine=n_d, first=n_p * pre.devices, machines=k_m)  # fmt: skip
             self.links.append({"id": f"kv-{a}", "from": a, "to": b, "carries": "kv",
                                "bytes_per_s": s._link_bytes_per_s(), "latency_s": 0.0,
                                "source": "machine_topology"})  # fmt: skip
@@ -788,7 +966,7 @@ class _Record:
             name += f"-to-{t.pool}-{t.devices}"
         self.names[k] = name
         self._role(name, o.kind, o.pool, pl, instances=ch["instances"], machine=first,
-                   per_machine=n // o.devices, first=0)  # fmt: skip
+                   per_machine=n // o.devices, first=0, machines=ch["machines"])  # fmt: skip
         if o.to is not None:
             self._link(name, o, self.opts[o.to])
 

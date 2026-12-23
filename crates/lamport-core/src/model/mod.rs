@@ -344,6 +344,8 @@ impl VisionEncoder {
     }
 }
 
+const MINIMAX_M2: &str = "minimax_m2";
+
 fn add(counts: &mut ParamCounts, class: TensorClass, n: u64) {
     if n > 0 {
         *counts.entry(class).or_insert(0) += n;
@@ -351,8 +353,14 @@ fn add(counts: &mut ParamCounts, class: TensorClass, n: u64) {
 }
 
 impl Attention {
-    /// Weight parameters of one layer's attention, per class. O(1).
+    /// Weight parameters of one layer's attention, per class. O(1). `model_type` selects
+    /// architecture-specific QK-norm shapes (MiniMax-M2's full-width QK RMSNorm).
     pub fn params(&self, hidden: u64, out: &mut ParamCounts) {
+        self.params_for(None, hidden, out);
+    }
+
+    /// Weight parameters of one layer's attention, per class, for a `model_type`.
+    pub fn params_for(&self, model_type: Option<&str>, hidden: u64, out: &mut ParamCounts) {
         match *self {
             Attention::Gqa {
                 heads,
@@ -378,7 +386,15 @@ impl Attention {
                     add(out, TensorClass::AttnOut, hidden);
                 }
                 if qk_norm {
-                    add(out, TensorClass::Norm, 2 * d);
+                    // MiniMax-M2's q_norm and k_norm are each one RMSNorm over a full projected
+                    // width (heads*d and kv*d, i.e. (heads + kv) * head_dim); other QK-norm
+                    // families (Qwen3, Gemma, GLM) use one vector per head, 2 * head_dim.
+                    let n = if model_type == Some(MINIMAX_M2) {
+                        (q + kv) * d
+                    } else {
+                        2 * d
+                    };
+                    add(out, TensorClass::Norm, n);
                 }
             }
             Attention::Mla {
@@ -748,8 +764,13 @@ impl LayerGroup {
 
     /// Parameters of one layer of the group, per class (its hidden-size norms included).
     pub fn layer_params(&self, hidden: u64) -> ParamCounts {
+        self.layer_params_for(None, hidden)
+    }
+
+    /// Parameters of one layer of the group, per class, for a `model_type`.
+    pub fn layer_params_for(&self, model_type: Option<&str>, hidden: u64) -> ParamCounts {
         let mut c = ParamCounts::new();
-        self.attention.params(hidden, &mut c);
+        self.attention.params_for(model_type, hidden, &mut c);
         self.ffn.params(hidden, &mut c);
         add(&mut c, TensorClass::Norm, self.norms() * hidden);
         if self.role == LayerRole::Mtp {
@@ -806,7 +827,7 @@ impl ModelSpec {
         }
         add(&mut c, TensorClass::Norm, h); // final norm
         for g in self.decoder_groups() {
-            for (class, n) in g.layer_params(h) {
+            for (class, n) in g.layer_params_for(Some(self.source.model_type.as_str()), h) {
                 add(&mut c, class, n * u64::from(g.len()));
             }
         }
@@ -824,7 +845,8 @@ impl ModelSpec {
         for g in self.decoder_groups() {
             let n = u64::from(g.len());
             let mut attn = ParamCounts::new();
-            g.attention.params(h, &mut attn);
+            g.attention
+                .params_for(Some(self.source.model_type.as_str()), h, &mut attn);
             let attn_mm: u64 = attn
                 .iter()
                 .filter(|(c, _)| **c != TensorClass::Norm)
@@ -840,7 +862,12 @@ impl ModelSpec {
             .groups
             .iter()
             .filter(|g| g.role == LayerRole::Mtp)
-            .map(|g| u64::from(g.len()) * g.layer_params(h).values().sum::<u64>())
+            .map(|g| {
+                u64::from(g.len())
+                    * g.layer_params_for(Some(self.source.model_type.as_str()), h)
+                        .values()
+                        .sum::<u64>()
+            })
             .sum();
         Summary {
             total_params: by_class.values().sum(),
