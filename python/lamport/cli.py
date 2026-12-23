@@ -1093,6 +1093,18 @@ def _warn_leaks(args: argparse.Namespace) -> None:
 
 
 def _schema(args: argparse.Namespace) -> int:
+    if args.name is not None and not args.draft:
+        print("lamport schema: --name goes with --draft", file=sys.stderr)
+        return 2
+    if args.draft:
+        from lamport import machine_draft  # noqa: PLC0415 - only --draft needs it
+
+        try:
+            print(machine_draft.draft(args.name), end="")
+        except ValueError as e:
+            print(f"lamport schema: {e}", file=sys.stderr)
+            return 2
+        return 0
     print(json.dumps(machine.schema(), indent=2))
     return 0
 
@@ -2373,12 +2385,24 @@ def _add_vendor_parser(sub: Any) -> None:
     )
     v.add_argument("directory", help="where to create it (not inside the public repository)")
     v.add_argument("--name", required=True, help="vendor or machine name, e.g. acme-x1")
-    v.add_argument("--from", dest="template", help="machine file to start from (copied, renamed)")
+    v.add_argument("--from", dest="template",
+                   help="machine file to start from (copied, renamed); without it, the "
+                   "'lamport schema --draft' draft is written")  # fmt: skip
     v.set_defaults(func=_vendor_init)
 
 
 def _add_schema_parser(sub: Any) -> None:
-    p = sub.add_parser("schema", help="print the machine file JSON Schema")
+    p = sub.add_parser(
+        "schema",
+        help="print the machine file JSON Schema, or with --draft a draft machine file",
+    )
+    p.add_argument(
+        "--draft",
+        action="store_true",
+        help="print a draft machine file instead: every schema field, required ones empty, "
+        "optional ones commented out, a source on every block with figures, and no figures",
+    )
+    p.add_argument("--name", help="with --draft: the machine name to fill in, e.g. acme-x1")
     p.set_defaults(func=_schema)
 
 
