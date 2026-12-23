@@ -470,7 +470,12 @@ pub struct Inventory {
     pub draft: Option<std::sync::Arc<Inventory>>,
 }
 
-fn attention_tensors(a: &Attention, h: u64, out: &mut Vec<Tensor>) -> (u64, u32, u64, u64) {
+fn attention_tensors(
+    a: &Attention,
+    model_type: Option<&str>,
+    h: u64,
+    out: &mut Vec<Tensor>,
+) -> (u64, u32, u64, u64) {
     let t = |class, params, shard| Tensor {
         class,
         params,
@@ -507,7 +512,13 @@ fn attention_tensors(a: &Attention, h: u64, out: &mut Vec<Tensor>) -> (u64, u32,
                 out.push(t(TensorClass::AttnOut, h, Shard::Replicate));
             }
             if qk_norm {
-                out.push(t(TensorClass::Norm, 2 * d, Shard::Replicate));
+                // Full-width QK RMSNorm (MiniMax-M2) spans heads*head_dim and kv_heads*head_dim.
+                let n = if model_type == Some("minimax_m2") {
+                    (q + kv) * d
+                } else {
+                    2 * d
+                };
+                out.push(t(TensorClass::Norm, n, Shard::Replicate));
             }
             (2 * kv * d, kv_heads, 4 * q * d, 4 * q * d)
         }
@@ -821,7 +832,12 @@ impl Inventory {
         for g in &spec.groups {
             for index in g.start..g.end {
                 let mut tensors = Vec::new();
-                let (kv, kv_heads, dec, pre) = attention_tensors(&g.attention, h, &mut tensors);
+                let (kv, kv_heads, dec, pre) = attention_tensors(
+                    &g.attention,
+                    Some(spec.source.model_type.as_str()),
+                    h,
+                    &mut tensors,
+                );
                 let ix = match g.attention {
                     Attention::Mla { indexer, .. } => indexer,
                     Attention::Gqa { .. }

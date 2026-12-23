@@ -1089,3 +1089,36 @@ fn llama_3_2_drafts_match_their_checkpoints() {
         6_425_499_648 / 2
     );
 }
+
+/// MiniMax-M2.5 (`minimax_m2`): an FP8-block checkpoint (`weight_block_size` 128x128).
+/// The Hugging Face safetensors metadata counts 227,410,968,576 F8_E4M3 elements (attention
+/// q/k/v/o and 256 routed experts per layer), 1,230,021,632 BF16 elements (embedding, head,
+/// q_norm of 48*128, k_norm of 8*128, two layernorms and final norm) and 48,774,656 F32
+/// elements (router gate and `e_score_correction_bias`), for 228,689,764,864 parameters. The
+/// checkpoint also stores 13,880,064 F32 block scales (`weight_scale_inv`), giving 230,121,630,720
+/// bytes of tensor data. The published MiniMax-M2.5 model code has no per-expert norms; the
+/// config's MTP fields have no tensors in the index.
+#[test]
+fn minimax_m2_matches_checkpoint_dtypes() {
+    let m = spec("minimax-m2.5");
+    let s = m.summary();
+    let expert = 62 * 256 * 3 * 3072 * 1536;
+    let fp8 = 62 * ((6144 + 2 * 1024 + 6144) * 3072 + 256 * 3 * 1536 * 3072);
+    let bf16 = 2 * 200_064 * 3072 + 62 * (6144 + 1024 + 2 * 3072) + 3072;
+    let fp32 = 62 * (256 * 3072 + 256);
+    let scales = 62 * (256 * 3 * (12 * 24) + 48 * 24 + 24 * 48 + 2 * 8 * 24);
+    assert_eq!(s.params_by_class[&TensorClass::Expert], expert);
+    assert_eq!(
+        (fp8, bf16, fp32),
+        (227_410_968_576, 1_230_021_632, 48_774_656)
+    );
+    assert_eq!(s.total_params, fp8 + bf16 + fp32);
+    assert_eq!(s.total_params, 228_689_764_864);
+    assert_eq!(s.layers, 62);
+    assert_eq!(s.mtp_params, 0);
+    assert_eq!(s.kv_elements_per_token, 62 * 2 * 8 * 128);
+    assert_eq!(s.params_by_class[&TensorClass::Router], fp32);
+    assert_eq!(s.params_by_class[&TensorClass::Norm], 3072 + 62 * 13312);
+    assert_eq!(s.active_matmul_params, 10_415_112_192);
+    assert_eq!(fp8 + 2 * bf16 + 4 * fp32 + 4 * scales, 230_121_630_720);
+}

@@ -22,7 +22,10 @@ GEMMA = ("gemma2", "gemma3_text", "gemma4_text")
 """Gemma: sandwich norms (four hidden-size norms per layer) and tied embeddings by default."""
 
 QWEN3_HYBRID = ("qwen3_next", "qwen3_5_text", "qwen3_5_moe_text")
-"""Gated DeltaNet + gated full-attention hybrid architectures (Qwen3-Next and Qwen3.5)."""
+
+MINIMAX_M2 = "minimax_m2"
+"""MiniMax-M2: GQA with a full-width QK RMSNorm and an all-layer MoE whose router carries a
+score bias (``use_routing_bias``)."""
 
 TIED_BY_DEFAULT = ("qwen2", "qwen3", *GEMMA)
 
@@ -229,6 +232,9 @@ def _attention(c: dict[str, Any], mt: str, linear: bool = False) -> tuple[Counte
             mt == "glm4_moe" and c.get("use_qk_norm", False)
         ):
             p["norm"] += 2 * d
+        if mt == MINIMAX_M2 and c.get("use_qk_norm", False):
+            # Full-width QK RMSNorm: q_norm covers the query width, k_norm the key width.
+            p["norm"] += (nh + nkv) * d
         if mt == "gpt_oss":
             p["norm"] += nh  # attention sinks, one logit per head
         kv = 2 * nkv * d  # Llama 4's QK norm is a weightless L2 norm
@@ -237,7 +243,7 @@ def _attention(c: dict[str, Any], mt: str, linear: bool = False) -> tuple[Counte
 
 
 def _is_moe(c: dict[str, Any], mt: str, i: int) -> bool:
-    if mt in ("mixtral", "gpt_oss", "gemma4_text"):  # Gemma 4: per checkpoint, every layer
+    if mt in (MINIMAX_M2, "mixtral", "gpt_oss", "gemma4_text"):  # every layer
         return mt != "gemma4_text" or bool(c.get("enable_moe_block"))
     if mt == "llama4":
         if c.get("moe_layers") is not None:
@@ -263,7 +269,10 @@ def _ffn(c: dict[str, Any], mt: str, moe: bool) -> tuple[Counter[str], int]:
         if c.get("mlp_bias"):
             p["mlp"] += (mats - 1) * i + h
         return p, p["mlp"]
-    if mt in ("mixtral", "gpt_oss"):
+    if mt == MINIMAX_M2:
+        e, ie = c["num_local_experts"], c["intermediate_size"]
+        shared = c.get("shared_intermediate_size") or 0
+    elif mt in ("mixtral", "gpt_oss"):
         e, ie, shared = c["num_local_experts"], c["intermediate_size"], 0
     elif mt == "llama4":  # one shared expert, as wide as a routed one
         e, ie = c["num_local_experts"], c["intermediate_size"]
@@ -290,7 +299,9 @@ def _ffn(c: dict[str, Any], mt: str, moe: bool) -> tuple[Counter[str], int]:
     p["shared_expert"] += mats * h * shared
     # Nemotron-H keeps its router bias as a buffer, not a parameter: not counted.
     router_bias = mt != NEMOTRON_H and (
-        c.get("topk_method") == "noaux_tc" or mt in ("gpt_oss", "glm4_moe", "glm4_moe_lite")
+        c.get("topk_method") == "noaux_tc"
+        or mt in ("gpt_oss", "glm4_moe", "glm4_moe_lite")
+        or (mt == MINIMAX_M2 and c.get("use_routing_bias", False))
     )
     p["router"] += h * e + (e if router_bias else 0) + shared_gate
     active = k * (mats * h * ie + expert_bias) + mats * h * shared + h * e + shared_gate

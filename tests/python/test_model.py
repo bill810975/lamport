@@ -194,3 +194,70 @@ def test_glm4_published_latency_trust_check() -> None:
     abs_errors.sort()
     median_err = abs_errors[len(abs_errors) // 2]
     assert median_err < 0.35, f"median |error| {median_err:.1%} over {len(abs_errors)} points"
+
+
+# Published SGLang Cookbook benchmark for MiniMax-M2.5 (`minimax_m2`) on 8x NVIDIA H100 80GB
+# HBM3 (SGLang 0.5.9, TP=8, EP=8, `--mem-fraction-static 0.85`). The check uses the H100
+# benchmark's lowest published concurrency (1): 10 random requests, 6101/10 = 610.1 mean input
+# tokens, 4220/10 = 422 mean output tokens, published Mean TPOT 8.05 ms. Pinned at
+# sgl-project/sglang commit dda074702d4a14fb2952c5975d2c7d6353f4d8d5, section 5.1.3.1. The
+# recipe does not state a KV cache dtype (`--kv-cache-dtype` is unset), so `kv_format` bf16 is
+# assumed.
+_MINIMAX_M25_H100_URL = (
+    "https://github.com/sgl-project/sglang/blob/dda074702d4a14fb2952c5975d2c7d6353f4d8d5"
+    "/docs/cookbook/autoregressive/MiniMax/MiniMax-M2.5.mdx#5131-low-concurrency"
+)
+MINIMAX_M25_PUBLISHED_LATENCY = [
+    ("minimax-m2.5", "h100x8-nvlink", "fp8", "bf16", 8, True, 1,
+     6101 / 10, 4220 / 10, 0.00805, _MINIMAX_M25_H100_URL),
+]  # fmt: skip
+
+
+def test_minimax_m25_published_latency_trust_check() -> None:
+    """Published-number trust check for MiniMax-M2.5 (``minimax_m2``, a GQA + full-width
+    QK-RMSNorm + 256-expert top-8 MoE) against the lowest-concurrency point of the SGLang
+    Cookbook's H100 benchmark, using Lamport's unmodified shipped
+    ``h100x8-nvlink.vllm.calib.yaml`` (fitted on 85 vLLM points from other models and never
+    seeing MiniMax). Low-concurrency decode is what the cost model predicts without a
+    concurrency model; the point is checked against the repository's 20% trust threshold."""
+    from lamport import _core  # noqa: PLC0415
+
+    for (
+        name,
+        mach,
+        wfmt,
+        kvfmt,
+        tp,
+        ep,
+        conc,
+        isl,
+        osl,
+        published_s,
+        _url,
+    ) in MINIMAX_M25_PUBLISHED_LATENCY:
+        cfg = str(ROOT / "models" / name / "config.json")
+        mpath = str(ROOT / "machines" / f"{mach}.yaml")
+        cpath = str(ROOT / "calibrations" / "public" / f"{mach}.vllm.calib.yaml")
+        plan = json.dumps(
+            {
+                "tp": tp,
+                "dp": 1,
+                "pp": 1,
+                "expert_parallel": ep,
+                "weight_format": wfmt,
+                "kv_format": kvfmt,
+            }
+        )
+        ctx = isl + osl / 2.0
+        state_doc: dict[str, object] = {"contexts": [ctx] * conc}
+        if conc > 1:
+            state_doc["prefill_tokens"] = round((conc - 1) * isl / osl)
+            state_doc["prefill_context"] = 0
+        state = json.dumps(state_doc)
+        unc = json.loads(_core.CostModel(cfg, mpath, "{}", None).step(plan, state))
+        cal = json.loads(_core.CostModel(cfg, mpath, "{}", cpath).step(plan, state))
+        assert unc["feasible"] and cal["feasible"], (name, mach, tp, conc)
+        # Uncalibrated uses datasheet peaks and minimal overheads, so it sits below measured TPOT.
+        assert unc["tpot"] < published_s, (name, mach, tp, conc, unc["tpot"], published_s)
+        rel_err = abs(cal["tpot"] / published_s - 1.0)
+        assert rel_err < 0.20, (name, mach, tp, conc, cal["tpot"], published_s, rel_err)
