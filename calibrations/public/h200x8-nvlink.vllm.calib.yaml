@@ -3,8 +3,8 @@
 {
   "schema": "calib-v1",
   "machine": "h200x8-nvlink",
-  "data_sha256": "b3d99c538d4f04766f32772f8845a12d1d87e11bd314ed3ea7f0afc1778ef848",
-  "environment": "public calibration: vllm (vllm/vllm-openai:v0.18.0, vllm/vllm-openai:v0.22.0); 108 points from 5 sources",
+  "data_sha256": "bb0359842715bfec7e459e7e84a1407f49c6f9d78e1773d7b4fef94d4a0c8b74",
+  "environment": "public calibration: vllm (vllm/vllm-openai:v0.18.0, vllm/vllm-openai:v0.22.0); 120 points from 5 sources",
   "tier_read_bytes_per_s": {
     "hbm": {
       "value": 3494359631088.0596,
@@ -13,7 +13,14 @@
       "n": 108
     }
   },
-  "efficiency": {},
+  "efficiency": {
+    "prefill": {
+      "value": 0.4201975677693497,
+      "lo": 0.38101689864310095,
+      "hi": 0.4634072572320917,
+      "n": 12
+    }
+  },
   "c0_s": {
     "value": 0.0022819346319004653,
     "lo": 0.0018821110771717895,

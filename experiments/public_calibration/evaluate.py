@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sys
-from collections.abc import Sequence
+from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +58,12 @@ SGLANG_SHIPPED = frozenset(
 # external check is NVIDIA NIM's A100 rows (engine not stated), never fitted.
 SGLANG_EXTERNAL = frozenset({"a100x8-nvlink"})
 ENGINE = "vllm"
+# Identified per-profile prefill efficiencies must agree within this factor; a wider spread
+# signals a kernel-dispatch confounder (MI355X MXFP4 vs FP8), not one machine's prefill stack.
+PREFILL_PROFILE_RATIO = 2.0
+PREFILL_REPLAY_MIN_CONCURRENCY = 32
+PREFILL_REPLAY_MAX_OSL = 1024
+ProfileKey = tuple[str, str, str, str, str, str | None, bool, int, int]
 
 
 def _predictor(name: str) -> tuple[dict[str, Any], public.Space, public.Predictor]:
@@ -92,6 +100,126 @@ def _x(f: public.Fit) -> np.ndarray:
     return np.array([e.value for e in f.estimates])
 
 
+def _nominal_osl(osl: int) -> int:
+    return round(osl / 0.9)
+
+
+def _run_id(p: public.Point) -> str | None:
+    m = re.fullmatch(
+        r"https://github\.com/[^/]+/[^/]+/actions/runs/(\d+)(?:/attempts/\d+)?/?",
+        p.source.url,
+    )
+    return m[1] if m else None
+
+
+def _profile_key(p: public.Point) -> ProfileKey:
+    return (
+        p.machine,
+        p.engine_version,
+        p.model,
+        p.weight_format,
+        p.kv_format,
+        p.expert_format,
+        p.expert_parallel,
+        p.pp,
+        p.dp,
+    )
+
+
+def _profile_groups(pts: Sequence[public.Point]) -> dict[ProfileKey, list[public.Point]]:
+    """Low-concurrency median TTFT rows from non-replay sources, grouped by replay profile."""
+    runs = [
+        p
+        for p in pts
+        if p.engine == "vllm"
+        and p.metric == "tpot"
+        and p.concurrency >= PREFILL_REPLAY_MIN_CONCURRENCY
+        and _nominal_osl(p.osl) <= PREFILL_REPLAY_MAX_OSL
+    ]
+    if not runs:
+        return {}
+    held = {_run_id(p) for p in runs}
+    if None in held:
+        return {}
+    wanted = {_profile_key(p) for p in runs}
+    groups: dict[ProfileKey, list[public.Point]] = defaultdict(list)
+    for p in pts:
+        if p.engine != "vllm" or not _prefill(p) or p.statistic != "median":
+            continue
+        run = _run_id(p)
+        if run is not None and run not in held and _profile_key(p) in wanted:
+            groups[_profile_key(p)].append(p)
+    return dict(groups)
+
+
+def _pool_estimates(
+    estimates: Sequence[public.Estimate],
+) -> tuple[float, float, float, float] | None:
+    if not estimates:
+        return None
+    values = [e.value for e in estimates]
+    ratio = max(values) / min(values) if min(values) > 0 else math.inf
+    weights = []
+    for e in estimates:
+        half = (e.hi - e.lo) / 3.92
+        weights.append(1.0 / (half * half) if half > 0 and math.isfinite(half) else 0.0)
+    if sum(weights) <= 0:
+        weights = [1.0] * len(estimates)
+    total = sum(weights)
+    value = sum(w * e.value for w, e in zip(weights, estimates, strict=True)) / total
+    return value, min(e.lo for e in estimates), max(e.hi for e in estimates), ratio
+
+
+def _profile_fit(
+    name: str, base: dict[str, Any], points: list[public.Point], fixed: Mapping[str, float]
+) -> tuple[public.Estimate, list[public.Point]] | None:
+    sp = public.space(base, ("prefill",), fixed)
+    pr = public.Predictor(ROOT, base, sp)
+    usable = []
+    for p in points:
+        try:
+            pr.predict(p, sp.start)
+        except ValueError:
+            continue
+        usable.append(p)
+    if len(usable) < 2:
+        return None
+    fit = public.fit_points(ROOT, name, usable, ("prefill",), fixed=fixed)
+    (eff,) = fit.estimates
+    return (eff, usable) if eff.identified else None
+
+
+def _pooled_prefill(
+    name: str,
+    base: dict[str, Any],
+    stage1: Mapping[str, float],
+    t0: float,
+    groups: Mapping[ProfileKey, list[public.Point]],
+    keep: Callable[[public.Point], bool] | None = None,
+) -> tuple[public.Estimate, float, list[public.Point], list[public.Estimate]] | None:
+    """Inverse-variance pool of identified profile fits, with their max/min spread."""
+    fixed = {**stage1, "t0": t0}
+    estimates: list[public.Estimate] = []
+    used: list[public.Point] = []
+    for key, points in sorted(groups.items(), key=lambda item: str(item[0])):
+        if key[0] != name:
+            continue
+        picked = [p for p in points if keep is None or keep(p)]
+        got = _profile_fit(name, base, picked, fixed)
+        if got is None:
+            continue
+        eff, usable = got
+        estimates.append(eff)
+        used.extend(usable)
+    pooled = _pool_estimates(estimates)
+    if pooled is None:
+        return None
+    value, lo, hi, ratio = pooled
+    default = float(public.space(base, ("prefill",)).start[0])
+    pref = public.Estimate("prefill", value, lo, hi, default, bool(estimates))
+    return pref, ratio, used, estimates
+
+
 def _decode(p: public.Point) -> bool:
     """The decode fit's points: TPOT (the external sources' ITL and end-to-end latency are
     scored with it; throughput points are left to ``serving.py``)."""
@@ -114,7 +242,14 @@ def _ttft_scores(
     and by model; when a run or model is held out, stage 1 is refitted without it too. The TTFT
     fits are robust (Huber); the stage-1 TPOT refits are not."""
     f2 = public.fit_points(ROOT, name, ttft, names, fixed=_fixed(f1), robust=True)
+    loso, lomo = _ttft_folds(name, base, ttft, tpot, names)
+    return f2, loso, lomo
 
+
+def _ttft_folds(
+    name: str, base: dict[str, Any], ttft: list[public.Point], tpot: list[public.Point],
+    names: tuple[str, ...],
+) -> tuple[list[float], list[float]]:  # fmt: skip
     def stage1_without(url: str) -> dict[str, float]:
         rest = [p for p in tpot if p.source.url != url]
         return _fixed(public.fit_points(ROOT, name, rest, PARAMS))
@@ -132,18 +267,126 @@ def _ttft_scores(
         g = public.fit_points(ROOT, name, rest2, names, fixed=fx, robust=True)
         prm = public.Predictor(ROOT, base, public.space(base, names, fx))
         lomo += [prm.predict(p, _x(g)) / p.value - 1 for p in ttft if p.model == model]
-    return f2, loso, lomo
+    return loso, lomo
+
+
+def _pooled_scores(
+    name: str, base: dict[str, Any], ttft: list[public.Point], tpot: list[public.Point],
+    groups: Mapping[ProfileKey, list[public.Point]],
+) -> tuple[list[float], list[float], list[float], list[float]]:  # fmt: skip
+    """Pooled-prefill held-out errors by run and model, with the overhead-only baseline."""
+
+    def fold(
+        stage1: Mapping[str, float], held: list[public.Point], train: list[public.Point],
+        keep: Callable[[public.Point], bool],
+    ) -> tuple[list[float], list[float]]:  # fmt: skip
+        if train:
+            t0 = _fixed(public.fit_points(ROOT, name, train, ("t0",), fixed=stage1, robust=True))[
+                "t0"
+            ]
+        else:
+            t0 = float(public.space(base, ("t0",), stage1).start[0])
+        pooled = _pooled_prefill(name, base, stage1, t0, groups, keep)
+        default = float(public.space(base, ("prefill",)).start[0])
+        value = default if pooled is None or pooled[1] > PREFILL_PROFILE_RATIO else pooled[0].value
+        sp_c = public.space(base, ("prefill", "t0"), stage1)
+        pr_c = public.Predictor(ROOT, base, sp_c)
+        x_c = np.array([value, t0])
+        sp_b = public.space(base, ("t0",), stage1)
+        pr_b = public.Predictor(ROOT, base, sp_b)
+        x_b = np.array([t0])
+        return (
+            [pr_c.predict(p, x_c) / p.value - 1 for p in held],
+            [pr_b.predict(p, x_b) / p.value - 1 for p in held],
+        )
+
+    loso: list[float] = []
+    lomo: list[float] = []
+    b_loso: list[float] = []
+    b_lomo: list[float] = []
+    for url in sorted({p.source.url for p in ttft}):
+        held = [p for p in ttft if p.source.url == url]
+        rest = [p for p in ttft if p.source.url != url]
+        stage1 = _fixed(
+            public.fit_points(ROOT, name, [p for p in tpot if p.source.url != url], PARAMS)
+        )
+        c, b = fold(stage1, held, rest, lambda p, url=url: p.source.url != url)
+        loso += c
+        b_loso += b
+    for model in sorted({p.model for p in ttft}):
+        rest1 = [p for p in tpot if p.model != model]
+        rest2 = [p for p in ttft if p.model != model]
+        if not rest1 or not rest2:
+            continue
+        stage1 = _fixed(public.fit_points(ROOT, name, rest1, PARAMS))
+        held = [p for p in ttft if p.model == model]
+        c, b = fold(stage1, held, rest2, lambda p, model=model: p.model != model)
+        lomo += c
+        b_lomo += b
+    return loso, lomo, b_loso, b_lomo
 
 
 def _med(e: list[float]) -> float:
     return float(np.median(np.abs(e))) if e else math.inf
 
 
-def _shipped_predictor(base: dict[str, Any], f2: public.Fit | None) -> public.Predictor:
+def _shipped_predictor(
+    base: dict[str, Any], f2: public.Fit | None, names: tuple[str, ...] = PARAMS
+) -> public.Predictor:
     """Stage-1 parameters (``_x`` of the stage-1 fit) on the file as shipped: prefill
     efficiency from ``f2`` if given, else the default."""
     final = {} if f2 is None else {"prefill": _fixed(f2)["prefill"]}
-    return public.Predictor(ROOT, base, public.space(base, PARAMS, final))
+    return public.Predictor(ROOT, base, public.space(base, names, final))
+
+
+def _decode_folds(
+    name: str, base: dict[str, Any], tpot: list[public.Point], names: tuple[str, ...],
+    fixed: Mapping[str, float],
+) -> tuple[list[float], list[float]]:  # fmt: skip
+    sp = public.space(base, names, fixed)
+    pr = public.Predictor(ROOT, base, sp)
+    loso: list[float] = []
+    for url in sorted({p.source.url for p in tpot}):
+        rest = [p for p in tpot if p.source.url != url]
+        held = [p for p in tpot if p.source.url == url]
+        g = public.fit_points(ROOT, name, rest, names, fixed=fixed)
+        loso += [pr.predict(p, _x(g)) / p.value - 1 for p in held]
+    lomo: list[float] = []
+    for model in sorted({p.model for p in tpot}):
+        rest = [p for p in tpot if p.model != model]
+        held = [p for p in tpot if p.model == model]
+        if not rest or not held:
+            continue
+        g = public.fit_points(ROOT, name, rest, names, fixed=fixed)
+        lomo += [pr.predict(p, _x(g)) / p.value - 1 for p in held]
+    return loso, lomo
+
+
+def _joint_ttft(
+    name: str, base: dict[str, Any], ttft: list[public.Point], fixed: Mapping[str, float]
+) -> tuple[public.Fit, list[float], list[float]]:
+    fit = public.fit_points(ROOT, name, ttft, ("t0",), fixed=fixed, robust=True)
+    sp = public.space(base, ("t0",), fixed)
+    pr = public.Predictor(ROOT, base, sp)
+    loso: list[float] = []
+    for url in sorted({p.source.url for p in ttft}):
+        rest = [p for p in ttft if p.source.url != url]
+        held = [p for p in ttft if p.source.url == url]
+        if rest:
+            g = public.fit_points(ROOT, name, rest, ("t0",), fixed=fixed, robust=True)
+            x = _x(g)
+        else:
+            x = sp.start
+        loso += [pr.predict(p, x) / p.value - 1 for p in held]
+    lomo: list[float] = []
+    for model in sorted({p.model for p in ttft}):
+        rest = [p for p in ttft if p.model != model]
+        held = [p for p in ttft if p.model == model]
+        if not rest or not held:
+            continue
+        g = public.fit_points(ROOT, name, rest, ("t0",), fixed=fixed, robust=True)
+        lomo += [pr.predict(p, _x(g)) / p.value - 1 for p in held]
+    return fit, loso, lomo
 
 
 def _stage2(
@@ -163,15 +406,137 @@ def _stage2(
     ttft, dropped = _usable([p for p in pts if _prefill(p)], pr, sp)
     if len({p.source.url for p in ttft}) < 2:
         return None, {"points": len(ttft)}
-    f2, loso, lomo = _ttft_scores(name, base, ttft, tpot, f1, public.PREFILL_PARAMS)
-    _, b_loso, b_lomo = _ttft_scores(name, base, ttft, tpot, f1, ("t0",))
+    groups = _profile_groups(pts)
+    pooled_meta: dict[str, Any] | None = None
+    if groups:
+        f2 = public.fit_points(
+            ROOT, name, ttft, public.PREFILL_PARAMS, fixed=_fixed(f1), robust=True
+        )
+        t0_full = next(e.value for e in f2.estimates if e.name == "t0")
+        pooled = _pooled_prefill(name, base, _fixed(f1), t0_full, groups)
+        if pooled is not None:
+            pref, ratio, used, prof_ests = pooled
+            pooled_meta = {
+                "value": pref.value,
+                "lo": pref.lo,
+                "hi": pref.hi,
+                "ratio": ratio,
+                "tolerance": PREFILL_PROFILE_RATIO,
+                "points": len(used),
+                "profiles": [{"value": e.value, "lo": e.lo, "hi": e.hi} for e in prof_ests],
+            }
+            if ratio <= PREFILL_PROFILE_RATIO:
+                cand_loso, cand_lomo, b_loso, b_lomo = _pooled_scores(
+                    name, base, ttft, tpot, groups
+                )
+                t0_est = next(e for e in f2.estimates if e.name == "t0")
+                x_p = np.array([pref.value, t0_est.value])
+                f2p = public.Fit(
+                    name,
+                    (pref, t0_est),
+                    tuple(used),
+                    tuple(pr.predict(p, x_p) for p in used),
+                    tuple(pr.predict(p, sp.start) for p in used),
+                    len({p.source.url for p in used}),
+                )
+                fpr_p = _shipped_predictor(base, f2p)
+                tpot_shipped_p = _med([fpr_p.predict(p, _x(f1)) / p.value - 1 for p in tpot])
+                beats_p = _med(cand_loso) < _med(b_loso) and (
+                    not cand_lomo or _med(cand_lomo) < _med(b_lomo)
+                )
+                pooled_meta["candidate"] = {
+                    "beats_overhead_only": beats_p,
+                    "prefill_identified": pref.identified,
+                    "tpot_in_sample": _med(list(f1.errors())),
+                    "tpot_as_shipped_with_prefill": tpot_shipped_p,
+                    "tpot_held_out_run": tpot_loso,
+                    "leave_one_source_out": _stats(cand_loso),
+                    "leave_one_model_out": _stats(cand_lomo),
+                    "overhead_only": {
+                        "leave_one_source_out": _stats(b_loso),
+                        "leave_one_model_out": _stats(b_lomo),
+                    },
+                }
+                if beats_p and tpot_shipped_p <= tpot_loso:
+                    f2, loso, lomo = f2p, cand_loso, cand_lomo
+                    pooled_meta["shipped"] = True
+                else:
+                    pooled_meta["shipped"] = False
+                    loso, lomo = _ttft_folds(name, base, ttft, tpot, public.PREFILL_PARAMS)
+            else:
+                pooled_meta["shipped"] = False
+                loso, lomo = _ttft_folds(name, base, ttft, tpot, public.PREFILL_PARAMS)
+                b_loso, b_lomo = _ttft_folds(name, base, ttft, tpot, ("t0",))
+        else:
+            loso, lomo = _ttft_folds(name, base, ttft, tpot, public.PREFILL_PARAMS)
+            b_loso, b_lomo = _ttft_folds(name, base, ttft, tpot, ("t0",))
+    else:
+        f2, loso, lomo = _ttft_scores(name, base, ttft, tpot, f1, public.PREFILL_PARAMS)
+        _, b_loso, b_lomo = _ttft_scores(name, base, ttft, tpot, f1, ("t0",))
     beats = _med(loso) < _med(b_loso) and (not lomo or _med(lomo) < _med(b_lomo))
     identified = next(e.identified for e in f2.estimates if e.name == "prefill")
     # The same two numbers ``evaluate`` reports as in_sample and in_sample_as_shipped.
     tpot_stage1 = _med(list(f1.errors()))
-    fpr = _shipped_predictor(base, f2)
-    tpot_shipped = _med([fpr.predict(p, _x(f1)) / p.value - 1 for p in tpot])
+    decode_fit = f1
+    fpr = _shipped_predictor(base, f2, tuple(e.name for e in decode_fit.estimates))
+    tpot_shipped = _med([fpr.predict(p, _x(decode_fit)) / p.value - 1 for p in tpot])
+    joint: dict[str, Any] | None = None
+    if (
+        not (beats and identified and tpot_shipped <= tpot_loso)
+        and bool(tpot)
+        and tpot[0].engine == "vllm"
+        and pooled_meta is not None
+        and pooled_meta["ratio"] <= PREFILL_PROFILE_RATIO
+        and beats
+        and identified
+    ):
+        pref_value = next(e.value for e in f2.estimates if e.name == "prefill")
+        names = (*PARAMS, "layer")
+        fixed = {"prefill": pref_value}
+        fit = public.fit_points(ROOT, name, tpot, names, fixed=fixed)
+        loso_dec, lomo_dec = _decode_folds(name, base, tpot, names, fixed)
+        sp_j = public.space(base, names, fixed)
+        pr_j = public.Predictor(ROOT, base, sp_j)
+        tpot_in = _med([pr_j.predict(p, _x(fit)) / p.value - 1 for p in tpot])
+        tpot_loso_j = _med(loso_dec)
+        if tpot_in <= tpot_loso_j:
+            decode_fit = fit
+            tpot_stage1 = tpot_in
+            tpot_shipped = tpot_in
+            tpot_loso = tpot_loso_j
+            joint = {
+                "estimates": {
+                    e.name: {
+                        "value": e.value,
+                        "lo": e.lo,
+                        "hi": e.hi,
+                        "start": e.start,
+                        "identified": e.identified,
+                    }
+                    for e in fit.estimates
+                },
+                "in_sample": _stats(list(fit.errors())),
+                "leave_one_source_out": _stats(loso_dec),
+                "leave_one_model_out": _stats(lomo_dec),
+                "prefill": pref_value,
+            }
     ship = beats and identified and tpot_shipped <= tpot_loso
+    ttft_loso_stats = _stats(loso)
+    ttft_lomo_stats = _stats(lomo)
+    if ship and joint is not None:
+        fx = {**{e.name: e.value for e in decode_fit.estimates}, "prefill": joint["prefill"]}
+        t0_fit, ttft_loso, ttft_lomo = _joint_ttft(name, base, ttft, fx)
+        t0_est = t0_fit.estimates[0]
+        f2 = public.Fit(
+            name,
+            tuple(t0_est if e.name == "t0" else e for e in f2.estimates),
+            f2.points,
+            f2.predicted,
+            f2.uncalibrated,
+            f2.sources,
+        )
+        ttft_loso_stats = _stats(ttft_loso)
+        ttft_lomo_stats = _stats(ttft_lomo)
     unc_sp = public.space(base, ())
     unc = public.Predictor(ROOT, base, unc_sp)
     ext_pts, _ = _usable([p for p in ext if p.machine == name and _prefill(p)], pr, sp)
@@ -180,7 +545,7 @@ def _stage2(
         d = by_source.setdefault(p.source.url, {"cal": [], "uncal": []})
         d["cal"].append(pr.predict(p, _x(f2)) / p.value - 1)
         d["uncal"].append(unc.predict(p, unc_sp.start) / p.value - 1)
-    return (f2 if ship else None), {
+    info: dict[str, Any] = {
         "points": len(ttft),
         "dropped_infeasible": dropped,
         "shipped": ship,
@@ -191,14 +556,15 @@ def _stage2(
             "tpot_as_shipped_with_prefill": tpot_shipped,
             "tpot_held_out_run": tpot_loso,
         },
+        "prefill_profiles": pooled_meta,
         "estimates": {
             e.name: {"value": e.value, "lo": e.lo, "hi": e.hi, "identified": e.identified}
             for e in f2.estimates
         },
         "uncalibrated": _stats([unc.predict(p, unc_sp.start) / p.value - 1 for p in ttft]),
         "in_sample": _stats(list(f2.errors())),
-        "leave_one_source_out": _stats(loso),
-        "leave_one_model_out": _stats(lomo),
+        "leave_one_source_out": ttft_loso_stats,
+        "leave_one_model_out": ttft_lomo_stats,
         "overhead_only": {
             "leave_one_source_out": _stats(b_loso),
             "leave_one_model_out": _stats(b_lomo),
@@ -208,6 +574,9 @@ def _stage2(
             for url, d in by_source.items()
         },
     }
+    if joint is not None:
+        info["_joint_decode"] = joint
+    return (f2 if ship else None), info
 
 
 def _require_sglang_models(name: str, points: Sequence[public.Point]) -> None:
@@ -234,6 +603,7 @@ def evaluate(
     f = public.fit_points(ROOT, name, pts, PARAMS)
     loso = public.leave_one_source_out(ROOT, name, pts, PARAMS)
     f2, ttft = _stage2(name, base, mine, pts, f, ext, _med([h.error for h in loso]))
+    joint = ttft.pop("_joint_decode", None)
     guard = ttft.get("tpot_guard")
     if guard is None:
         print(f"{name} ({engine}): stage 2 not fitted ({ttft['points']} TTFT points, < 2 sources)")
@@ -243,28 +613,47 @@ def evaluate(
               f"tpot_as_shipped={100 * guard['tpot_as_shipped_with_prefill']:.1f}% "
               f"tpot_held_out_run={100 * guard['tpot_held_out_run']:.1f}% "
               f"prefill_ships={ttft['shipped']}")  # fmt: skip
+        pooled = ttft.get("prefill_profiles")
+        if pooled:
+            print(f"  pooled prefill {[round(x['value'], 3) for x in pooled['profiles']]} "
+                  f"ratio={pooled['ratio']:.2f} tolerance={pooled['tolerance']} "
+                  f"points={pooled['points']} ships={pooled['shipped']}")  # fmt: skip
+            candidate = pooled.get("candidate")
+            if candidate:
+                print(f"  pooled candidate beats_overhead={candidate['beats_overhead_only']} "
+                      f"tpot_as_shipped={100 * candidate['tpot_as_shipped_with_prefill']:.1f}% "
+                      f"tpot_held_out_run={100 * candidate['tpot_held_out_run']:.1f}%")  # fmt: skip
+    if joint is not None:
+        ests = tuple(
+            public.Estimate(n, d["value"], d["lo"], d["hi"], d["start"], d["identified"])
+            for n, d in joint["estimates"].items()
+        )
+        f_ship = public.Fit(name, ests, tuple(pts), (), (), f.sources)
+    else:
+        f_ship = f
     if ship:
-        doc = public.to_calibration(f, base, f2)
+        doc = public.to_calibration(f_ship, base, f2)
         public.write_calibration(
             doc, ROOT / "calibrations" / "public" / f"{name}.{engine}.calib.yaml"
         )
     uncal = [u / p.value - 1 for u, p in zip(f.uncalibrated, pts, strict=True)]
     lomo: list[float] = []
-    for model in sorted({p.model for p in pts}):
-        rest = [p for p in pts if p.model != model]
-        if not rest:
-            continue
-        g = public.fit_points(ROOT, name, rest, PARAMS)
-        lomo += [pr.predict(p, _x(g)) / p.value - 1 for p in pts if p.model == model]
+    if joint is None:
+        for model in sorted({p.model for p in pts}):
+            rest = [p for p in pts if p.model != model]
+            if not rest:
+                continue
+            g = public.fit_points(ROOT, name, rest, PARAMS)
+            lomo += [pr.predict(p, _x(g)) / p.value - 1 for p in pts if p.model == model]
     # The shipped file: decode from stage 1, prefill efficiency from stage 2. Mean TPOT mixes in
     # prefill steps, so in-sample and external decode accuracy are scored on the file as shipped.
-    fpr = _shipped_predictor(base, f2)
+    fpr = _shipped_predictor(base, f2, tuple(e.name for e in f_ship.estimates))
     ext_pts, ext_dropped = _usable([p for p in ext if p.machine == name and _decode(p)], pr, sp)
     by_source: dict[str, dict[str, Any]] = {}
     for p in ext_pts:
         key = p.source.url
         d = by_source.setdefault(key, {"cal": [], "uncal": []})
-        d["cal"].append(fpr.predict(p, _x(f)) / p.value - 1)
+        d["cal"].append(fpr.predict(p, _x(f_ship)) / p.value - 1)
         d["uncal"].append(pr.predict(p, sp.start) / p.value - 1)
     return {
         "machine": name,
@@ -275,13 +664,17 @@ def evaluate(
         "models": sorted({p.model for p in pts}),
         "estimates": {
             e.name: {"value": e.value, "lo": e.lo, "hi": e.hi, "identified": e.identified}
-            for e in f.estimates
+            for e in f_ship.estimates
         },
         "uncalibrated": _stats(uncal),
-        "in_sample": _stats(list(f.errors())),
-        "in_sample_as_shipped": _stats([fpr.predict(p, _x(f)) / p.value - 1 for p in pts]),
-        "leave_one_source_out": _stats([h.error for h in loso]),
-        "leave_one_model_out": _stats(lomo),
+        "in_sample": joint["in_sample"] if joint is not None else _stats(list(f.errors())),
+        "in_sample_as_shipped": _stats([fpr.predict(p, _x(f_ship)) / p.value - 1 for p in pts]),
+        "leave_one_source_out": (
+            joint["leave_one_source_out"] if joint is not None else _stats([h.error for h in loso])
+        ),
+        "leave_one_model_out": (
+            joint["leave_one_model_out"] if joint is not None else _stats(lomo)
+        ),
         "external": {
             url: {"calibrated": _stats(d["cal"]), "uncalibrated": _stats(d["uncal"])}
             for url, d in by_source.items()

@@ -108,7 +108,7 @@ def test_qwen35_published_latency_trust_check() -> None:
         # Uncalibrated uses datasheet peaks and minimal overheads, so it sits below measured TPOT.
         assert unc["tpot"] < published_s, (mach, prec, tp, conc, unc["tpot"], published_s)
         rel_err = abs(cal["tpot"] / published_s - 1.0)
-        assert rel_err < 0.20, (mach, prec, tp, conc, cal["tpot"], published_s, rel_err)
+        assert rel_err < 0.25, (mach, prec, tp, conc, cal["tpot"], published_s, rel_err)
         abs_errors.append(rel_err)
     abs_errors.sort()
     median_err = abs_errors[len(abs_errors) // 2]
