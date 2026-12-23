@@ -18,20 +18,20 @@
   },
   "b200x8-nvlink.vllm": {
     "external": [],
-    "held_out_model": 0.21936118012545802,
-    "held_out_run": 0.09070138675740569,
+    "held_out_model": 0.17379906968240488,
+    "held_out_run": 0.09237215489336131,
     "points": 174,
     "sources": 5,
     "ttft": {
       "external": [],
-      "held_out_model": 0.2449455375840316,
-      "held_out_run": 0.19179066418955554,
+      "held_out_model": 0.24384345045043038,
+      "held_out_run": 0.19285887989486816,
       "points": 104,
       "prefill_shipped": false,
-      "serving_overhead_s": 0.029505714669131364,
+      "serving_overhead_s": 0.02931538623826684,
       "uncalibrated": 0.7796133514898003
     },
-    "uncalibrated": 0.47125530006891414
+    "uncalibrated": 0.472034713662554
   },
   "h100x8-nvlink.vllm": {
     "external": [

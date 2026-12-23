@@ -74,6 +74,11 @@ MI355X_SGLANG = {
     RUN + "39166423424/attempts/1": ("dsr1", "fp8", "fp8"),
 }
 VERIFIED_SGLANG = {"mi325x8-xgmi": MI325X_SGLANG, "mi355x8-xgmi": MI355X_SGLANG}
+# Both B200 vLLM gpt-oss-120b launches pass --kv-cache-dtype fp8; reproduce ids 95631 and 417466.
+B200_VLLM_GPT_OSS_FP8_KV = {
+    RUN + "22411520603/attempts/2",  # id 95631, vllm-openai:v0.15.1
+    RUN + "26696226421/attempts/1",  # id 417466, vllm-openai:v0.22.0
+}
 
 
 def fetch(name: str) -> list[dict[str, Any]]:
@@ -145,6 +150,13 @@ def select(name: str, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             notes += f"; https://inferencex.semianalysis.com/api/v1/reproduce?id={r['id']}"
         else:
             fmt = formats(model, r["precision"], machine)
+            if (
+                model == "gpt-oss-120b"
+                and machine == "b200x8-nvlink"
+                and engine == "vllm"
+                and r["run_url"] in B200_VLLM_GPT_OSS_FP8_KV
+            ):
+                fmt["kv_format"] = "fp8"
         common = {
             "source": {"url": r["run_url"], "kind": "open-benchmark", "date": r["date"],
                        "evidence": "raw-file"},

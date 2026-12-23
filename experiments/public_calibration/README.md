@@ -16,7 +16,7 @@ request lengths and serving overhead. The existing shipped calibration stays fix
 so only the **additional** fit is held out. Each fold discards its temporary fits.
 This command never writes the high-load replay or calls its scorer.
 
-On the 2026-12-17 snapshot (file SHA-256 `5558c8a165f71cc6652a86bd6cbdbe5a359244f417bca10690eb597ce473bb8c`),
+On the 2026-12-17 snapshot (file SHA-256 `e296636cd2171584c300657095823d318ff25d063f8d5219a6d891199730d8e1`),
 four of twelve sweeps had a usable fit from another sweep. Values are the median of
 absolute relative errors over the **profiled rows** of each held-out run.
 
@@ -201,3 +201,36 @@ in both weight formats. We model this as BF16 using the same dtype assumption
 and length convention documented for [MI355X](#mi355x-sglang). The nominal lengths
 do not recover individual request draws. These two models offer limited evidence
 about transfer to other architectures, especially for TTFT.
+
+## gpt-oss KV
+
+Regenerate the 2026-12-17 file even if you have the earlier 3,552-point download.
+The file SHA-256 is now
+`e296636cd2171584c300657095823d318ff25d063f8d5219a6d891199730d8e1`. Point counts and
+keys are unchanged; the 168 B200 vLLM gpt-oss-120b rows now record
+`kv_format: fp8` instead of `bf16`.
+
+The two B200 vLLM gpt-oss-120b runs in the snapshot pass `--kv-cache-dtype fp8` in
+their stored reproduce logs (`logs.engine.engine_args.args.kv_cache_dtype`), so the
+fetcher keys the FP8 KV format on those run URLs:
+
+| 2026 | Engine image | Nominal ISL/OSL | Example launch | Run source |
+|---|---|---|---|---|
+| 02-25 | `vllm/vllm-openai:v0.15.1` | 1k/8k | [95631](https://inferencex.semianalysis.com/api/v1/reproduce?id=95631) | [22411520603](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/22411520603/attempts/2) |
+| 05-31 | `vllm/vllm-openai:v0.22.0` | 1k/1k and 8k/1k | [417466](https://inferencex.semianalysis.com/api/v1/reproduce?id=417466) | [26696226421](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/26696226421/attempts/1) |
+
+The 10 other vLLM gpt-oss-120b runs in the snapshot (H100, H200, MI300X, MI325X and
+MI355X) log their non-default arguments and omit `--kv-cache-dtype`, so they keep
+the BF16 default. The 4 TensorRT-LLM runs (B200 and H200) have no logged
+`engine_args`, so they stay out of scope under the per-run logged `engine_args`
+rule; the B200 TensorRT-LLM launchers configure `kv_cache_config: dtype: fp8`, and
+the H200 TensorRT-LLM launchers use `dtype: auto`. This change does not alter
+those runs. The snapshot has no SGLang gpt-oss-120b rows. A new B200 vLLM run
+gets FP8 only if its URL is added to `B200_VLLM_GPT_OSS_FP8_KV` after checking
+its reproduce log.
+
+```sh
+python experiments/public_calibration/fetch_inferencemax.py
+python experiments/public_calibration/evaluate.py
+python experiments/hackathon/score.py transfer
+```
