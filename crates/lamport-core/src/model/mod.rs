@@ -42,6 +42,8 @@ pub enum TensorClass {
     Norm,
     /// MTP-specific projections (e.g. DeepSeek `eh_proj`).
     MtpProj,
+    /// Loop-conditioning adapters, the loop seam, and the model-level loop weights (Dory2).
+    LoopConditioning,
 }
 
 /// Attention variant.
@@ -84,6 +86,23 @@ pub enum Attention {
         value_head_dim: u32,
         /// Causal convolution kernel width (`linear_conv_kernel_dim`).
         conv_kernel: u32,
+    },
+    /// Gated DeltaProduct (Dory2): Gated DeltaNet's recurrent state and causal convolution, with
+    /// `householder_steps` (`linear_num_householder`) Householder delta-rule steps per token.
+    /// No KV cache.
+    GatedDeltaProduct {
+        /// Query/key heads (`linear_num_key_heads`).
+        key_heads: u32,
+        /// Value heads (`linear_num_value_heads`).
+        value_heads: u32,
+        /// Query/key head dimension.
+        key_head_dim: u32,
+        /// Value head dimension.
+        value_head_dim: u32,
+        /// Causal convolution kernel width (`linear_conv_kernel_dim`).
+        conv_kernel: u32,
+        /// Householder steps per token (`linear_num_householder`).
+        householder_steps: u32,
     },
     /// Mamba-2 selective state-space mixer (Nemotron-H): no KV cache; each request keeps a
     /// fixed-size SSM state (`heads × head_dim × state`) and a short-convolution state over
@@ -247,6 +266,29 @@ pub struct LayerGroup {
     /// mixer, Mamba-2, attention or MLP, behind one pre-norm).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub single_norm: bool,
+    /// Parameters of each layer's loop-conditioning adapter and (at the first recurrent layer)
+    /// the loop seam (Dory2); 0 for models without loop conditioning.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub loop_conditioning: u64,
+    /// Times each layer is run per token (`n_recurrent_loops` for the shared recurrent block, 1
+    /// elsewhere; Dory2). A shared block layer's weight reads, compute, KV and recurrent-state
+    /// traffic and per-layer overhead repeat with each pass; its weights are stored once.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub loops: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+fn one() -> u32 {
+    1
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_one(n: &u32) -> bool {
+    *n == 1
 }
 
 /// Where a spec came from (N13 provenance).
@@ -256,6 +298,91 @@ pub struct ModelSource {
     pub model_type: String,
     /// SHA-256 of the config file bytes.
     pub config_sha256: String,
+}
+
+/// Where a model's layers run more than once per token, and what its loop conditioning costs
+/// (Dory2, arXiv:2610.12582).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LoopState {
+    /// First layer of the recurrent block (`n_input_layers`).
+    pub first_layer: u32,
+    /// One past the last layer of the recurrent block (`n_input_layers + n_recurrent_layers`).
+    pub last_layer: u32,
+    /// Times the recurrent block runs per token (`n_recurrent_loops`).
+    pub loops: u32,
+    /// Width of the loop-conditioning embedding (`loop_conditioning_hidden_size`).
+    pub cond_hidden: u32,
+    /// Rank of each conditioned layer's low-rank adapter (`loop_adapter_rank`).
+    pub adapter_rank: u32,
+    /// The loop seam mixes the input-block output back in (`loop_input_mixing`): a fourth
+    /// `hidden × cond` map.
+    pub input_mixing: bool,
+    /// Highest loop count the loop conditioner embeds (`loop_conditioning_max_loops`).
+    pub max_loops: u32,
+}
+
+impl LoopState {
+    /// Times layer `i` runs per token: `loops` for the recurrent block, once elsewhere.
+    pub fn passes(&self, layer: u32) -> u32 {
+        if layer >= self.first_layer && layer < self.last_layer {
+            self.loops
+        } else {
+            1
+        }
+    }
+
+    /// Loop-conditioning parameters of layer `i` and the seam (if the seam belongs to layer `i`):
+    /// every layer from `first_layer` on (the recurrent and output blocks) carries a conditioned
+    /// adapter (three `hidden × cond` heads with biases, a `rank × cond` gate with bias, and
+    /// `hidden × rank` up and `rank × hidden` down projections); the seam (four `hidden × cond`
+    /// maps with biases, or three without input mixing) is stored once, at the first recurrent
+    /// layer.
+    pub fn conditioning_params(&self, layer: u32, hidden: u64, n_layers: u32) -> u64 {
+        let h = hidden;
+        let c = u64::from(self.cond_hidden);
+        let r = u64::from(self.adapter_rank);
+        let mut n = 0;
+        if layer >= self.first_layer && layer < n_layers {
+            n += 3 * (h * c + h) + (r * c + r) + 2 * r * h;
+        }
+        if layer == self.first_layer {
+            // seam: split maps (`entry_gamma`, `entry_beta`, `exit_gate`, `input_mix`), each
+            // `hidden x cond` with bias, plus the entry RMSNorm weight.
+            n += (if self.input_mixing { 4 } else { 3 }) * (h * c + h) + h;
+        }
+        n
+    }
+
+    /// Model-level loop parameters: the loop conditioner (`2*cond -> cond` then `cond -> cond`)
+    /// and the adaptive-delta state update (`hidden × hidden` projection with bias and one
+    /// per-channel step parameter).
+    pub fn global_params(&self, hidden: u64) -> u64 {
+        let h = hidden;
+        let c = u64::from(self.cond_hidden);
+        3 * c * c + 2 * c + h * h + 2 * h
+    }
+
+    /// Matmul parameters of the model-level loop weights (biases excluded).
+    pub fn global_active_params(&self, hidden: u64) -> u64 {
+        let h = hidden;
+        let c = u64::from(self.cond_hidden);
+        3 * c * c + h * h
+    }
+
+    /// Matmul parameters one token multiplies through loop conditioning: adapters run once per
+    /// pass of their layer, the seam `loops` times.
+    pub fn conditioning_active_params(&self, hidden: u64, n_layers: u32) -> u64 {
+        let h = hidden;
+        let c = u64::from(self.cond_hidden);
+        let r = u64::from(self.adapter_rank);
+        let per_layer = 3 * h * c + r * c + 2 * r * h;
+        let mut n = 0;
+        for i in self.first_layer..n_layers {
+            n += u64::from(self.passes(i)) * per_layer;
+        }
+        n += u64::from(self.loops) * (if self.input_mixing { 4 } else { 3 }) * h * c;
+        n
+    }
 }
 
 /// A model, as layer groups.
@@ -271,6 +398,9 @@ pub struct ModelSpec {
     pub tied_embeddings: bool,
     /// Layer groups, main decoder first, then MTP layers.
     pub groups: Vec<LayerGroup>,
+    /// Shared recurrent block and loop conditioning (`None` unless the model loops).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_state: Option<LoopState>,
     /// Vision encoder and projector of a vision-language model; `None` for text-only models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision: Option<VisionEncoder>,
@@ -443,9 +573,46 @@ impl Attention {
                 );
                 add(out, TensorClass::AttnOut, vh * vd * hidden);
             }
+            Attention::GatedDeltaProduct { .. } => self.gdp_params(hidden, out),
             Attention::Mamba2 { .. } => self.mamba2_params(hidden, out),
             Attention::None => {}
         }
+    }
+
+    /// Weight parameters of one Gated DeltaProduct mixer: vLLM's GatedDeltaProductAttention
+    /// `in_proj` (output gate z; m value and m key projections; the query; m beta and one decay
+    /// projection, width `(m+1)·(vh·vd + kh·kd) + (m+1)·vh`), the shared convolution over q and
+    /// the m keys and m values, `A_log` and `dt_bias` per value head, the gated output norm over
+    /// the value width, and the output projection.
+    fn gdp_params(&self, hidden: u64, out: &mut ParamCounts) {
+        let Attention::GatedDeltaProduct {
+            key_heads,
+            value_heads,
+            key_head_dim,
+            value_head_dim,
+            conv_kernel,
+            householder_steps,
+        } = *self
+        else {
+            return;
+        };
+        let (kh, vh) = (u64::from(key_heads), u64::from(value_heads));
+        let (kd, vd, m) = (
+            u64::from(key_head_dim),
+            u64::from(value_head_dim),
+            u64::from(householder_steps),
+        );
+        add(
+            out,
+            TensorClass::AttnQkv,
+            hidden * ((m + 1) * (vh * vd + kh * kd) + (m + 1) * vh),
+        );
+        add(
+            out,
+            TensorClass::Norm,
+            self.conv_channels() * u64::from(conv_kernel) + 2 * vh + vh * vd,
+        );
+        add(out, TensorClass::AttnOut, vh * vd * hidden);
     }
 
     /// Weight parameters of one Mamba-2 mixer (nothing for the other kinds).
@@ -494,6 +661,18 @@ impl Attention {
                 2 * u64::from(key_heads) * u64::from(key_head_dim)
                     + u64::from(value_heads) * u64::from(value_head_dim)
             }
+            Attention::GatedDeltaProduct {
+                key_heads,
+                value_heads,
+                key_head_dim,
+                value_head_dim,
+                householder_steps,
+                ..
+            } => {
+                let (kh, vh) = (u64::from(key_heads), u64::from(value_heads));
+                let m = u64::from(householder_steps);
+                (1 + m) * kh * u64::from(key_head_dim) + m * vh * u64::from(value_head_dim)
+            }
             Attention::Mamba2 {
                 heads,
                 head_dim,
@@ -511,6 +690,13 @@ impl Attention {
     pub fn state_elements(&self) -> (u64, u64) {
         match *self {
             Attention::GatedDeltaNet {
+                value_heads,
+                key_head_dim,
+                value_head_dim,
+                conv_kernel,
+                ..
+            }
+            | Attention::GatedDeltaProduct {
                 value_heads,
                 key_head_dim,
                 value_head_dim,
@@ -543,6 +729,18 @@ impl Attention {
             Attention::GatedDeltaNet { conv_kernel, .. } => {
                 7 * self.state_elements().0 + 2 * self.conv_channels() * u64::from(conv_kernel)
             }
+            // Gated DeltaProduct: per state element, the decay once per token (1), each of the
+            // m Householder delta-rule steps (2·m for `Sᵀk` plus 2·m for the rank-1 update),
+            // and one query read-out `Sᵀq` (2): 3 + 4m; plus the convolution.
+            Attention::GatedDeltaProduct {
+                conv_kernel,
+                householder_steps,
+                ..
+            } => {
+                let m = u64::from(householder_steps);
+                (3 + 4 * m) * self.state_elements().0
+                    + 2 * self.conv_channels() * u64::from(conv_kernel)
+            }
             // Mamba-2 recurrent step: per state element, decay (1), the `dt·B·x` update (2) and
             // the `C` read-out (2); plus the depthwise convolution. As for Gated DeltaNet, the
             // chunked-scan (SSD) prefill's intra-chunk terms are not modelled.
@@ -569,7 +767,10 @@ impl Attention {
                     + u64::from(qk_rope_head_dim)
                     + indexer.map_or(0, |ix| u64::from(ix.head_dim))
             }
-            Attention::GatedDeltaNet { .. } | Attention::Mamba2 { .. } | Attention::None => 0,
+            Attention::GatedDeltaNet { .. }
+            | Attention::GatedDeltaProduct { .. }
+            | Attention::Mamba2 { .. }
+            | Attention::None => 0,
         }
     }
 
@@ -603,7 +804,10 @@ impl Attention {
                     }
                 }
             }
-            Attention::GatedDeltaNet { .. } | Attention::Mamba2 { .. } | Attention::None => 0,
+            Attention::GatedDeltaNet { .. }
+            | Attention::GatedDeltaProduct { .. }
+            | Attention::Mamba2 { .. }
+            | Attention::None => 0,
         }
     }
 }
@@ -734,6 +938,19 @@ impl LayerGroup {
         self.end <= self.start
     }
 
+    /// Matmul parameters one token multiplies in one pass of a layer: attention projections
+    /// (not norms) and the feed-forward's active part.
+    pub fn layer_active_matmul_params(&self, hidden: u64) -> u64 {
+        let mut attn = ParamCounts::new();
+        self.attention.params(hidden, &mut attn);
+        let attn_mm: u64 = attn
+            .iter()
+            .filter(|(c, _)| **c != TensorClass::Norm)
+            .map(|(_, n)| n)
+            .sum();
+        attn_mm + self.ffn.active_params(hidden)
+    }
+
     /// Hidden-size norms per layer: two, four with Gemma's sandwich norms, one for a
     /// single-mixer hybrid layer (Nemotron-H).
     pub fn norms(&self) -> u64 {
@@ -746,12 +963,20 @@ impl LayerGroup {
         }
     }
 
-    /// Parameters of one layer of the group, per class (its hidden-size norms included).
+    /// Parameters of one layer of the group, per class (its hidden-size norms and loop
+    /// conditioning adapter/seam included).
     pub fn layer_params(&self, hidden: u64) -> ParamCounts {
         let mut c = ParamCounts::new();
         self.attention.params(hidden, &mut c);
         self.ffn.params(hidden, &mut c);
         add(&mut c, TensorClass::Norm, self.norms() * hidden);
+        if self.loop_conditioning > 0 {
+            add(
+                &mut c,
+                TensorClass::LoopConditioning,
+                self.loop_conditioning,
+            );
+        }
         if self.role == LayerRole::Mtp {
             // DeepSeek MTP: enorm, hnorm, the final norm of the shared head, and eh_proj (2h -> h).
             add(&mut c, TensorClass::Norm, 3 * hidden);
@@ -783,6 +1008,17 @@ pub struct Summary {
     pub conv_state_elements: u64,
     /// Main-model decoder layers.
     pub layers: u32,
+    /// Layer passes per token: the decoder layers plus the extra passes of a shared recurrent
+    /// block (`(loops − 1)` times each recurrent layer); equals `layers` unless the model loops.
+    #[serde(default)]
+    pub layer_passes: u32,
+    /// Extra passes per token of looping (0 unless the model has a shared recurrent block).
+    #[serde(default)]
+    pub extra_layer_passes: u32,
+    /// Active matmul parameters per token of loop conditioning and the model-level loop weights
+    /// (Dory2); included in `active_matmul_params`.
+    #[serde(default)]
+    pub loop_active_params: u64,
     /// Vision encoder and projector parameters (0 for a text-only model); not in
     /// `total_params`, which is the language model's.
     #[serde(default)]
@@ -810,6 +1046,10 @@ impl ModelSpec {
                 add(&mut c, class, n * u64::from(g.len()));
             }
         }
+        if let Some(ls) = &self.loop_state {
+            // Model-level loop weights: conditioner and state update, stored once.
+            add(&mut c, TensorClass::LoopConditioning, ls.global_params(h));
+        }
         c
     }
 
@@ -823,19 +1063,21 @@ impl ModelSpec {
         let mut layers = 0;
         for g in self.decoder_groups() {
             let n = u64::from(g.len());
-            let mut attn = ParamCounts::new();
-            g.attention.params(h, &mut attn);
-            let attn_mm: u64 = attn
-                .iter()
-                .filter(|(c, _)| **c != TensorClass::Norm)
-                .map(|(_, n)| n)
-                .sum();
-            active += n * (attn_mm + g.ffn.active_params(h));
-            kv += n * g.attention.kv_elements_per_token();
+            let passes = u64::from(g.loops);
+            active += n * passes * g.layer_active_matmul_params(h);
+            kv += n * passes * g.attention.kv_elements_per_token();
             let (s, c) = g.attention.state_elements();
-            (ssm, conv) = (ssm + n * s, conv + n * c);
+            (ssm, conv) = (ssm + n * passes * s, conv + n * passes * c);
             layers += g.len();
         }
+        let loop_active = self.loop_state.map_or(0, |ls| {
+            ls.conditioning_active_params(h, layers) + ls.global_active_params(h)
+        });
+        active += loop_active;
+        let layer_passes: u32 = self
+            .decoder_groups()
+            .map(|g| g.len() * g.loops)
+            .sum::<u32>();
         let mtp_params = self
             .groups
             .iter()
@@ -851,6 +1093,9 @@ impl ModelSpec {
             ssm_state_elements: ssm,
             conv_state_elements: conv,
             layers,
+            layer_passes,
+            extra_layer_passes: layer_passes - layers,
+            loop_active_params: loop_active,
             vision_params: self.vision.map_or(0, |v| {
                 let (a, b) = v.params(h);
                 a + b

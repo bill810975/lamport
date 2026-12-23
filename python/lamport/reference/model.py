@@ -30,6 +30,12 @@ NEMOTRON_H = "nemotron_h"
 """Mamba-2 / GQA / relu² MLP hybrid: one mixer per layer behind one norm, as
 ``hybrid_override_pattern`` spells it (``M`` Mamba-2, ``*`` attention, ``-`` MLP)."""
 
+DORY2 = "dory2"
+"""Looped Gated DeltaProduct (GDP) / GQA / relu² MLP hybrid (NVIDIA Nemotron-Labs Dory2.0):
+one mixer per layer, one norm; the recurrent block `[n_input_layers, n_input_layers +
+n_recurrent_layers)` runs `n_recurrent_loops` times per token, and layers from `n_input_layers`
+on carry a loop-conditioning adapter (the seam is stored once, at `n_input_layers`)."""
+
 
 def text_config(c: dict[str, Any]) -> dict[str, Any]:
     """The language model's config: the ``text_config`` of multimodal Llama 4, Gemma 3 and
@@ -106,12 +112,80 @@ def layer_config(c: dict[str, Any], mt: str, i: int) -> dict[str, Any]:
 
 
 def is_linear(c: dict[str, Any], mt: str, i: int) -> bool:
-    """Qwen3-Next / Qwen3.5: decoder layer ``i`` is Gated DeltaNet (linear attention), not full."""
+    """Qwen3-Next / Qwen3.5: decoder layer ``i`` is Gated DeltaNet (linear attention), not full;
+    Dory2: Gated DeltaProduct."""
+    if mt == DORY2:
+        # GDP (linear attention), gated full attention, or a relu² MLP layer with no mixer.
+        return bool(c["layer_types"][i] == "linear_attention")
     if mt not in QWEN3_HYBRID:
         return False
     if c.get("layer_types") is not None:
         return bool(c["layer_types"][i] == "linear_attention")
     return bool((i + 1) % c["full_attention_interval"] != 0)
+
+
+def gdp_state(c: dict[str, Any]) -> tuple[int, int]:
+    """Gated DeltaProduct state per request per layer, elements: (SSM state, convolution state).
+    The convolution covers the query and the m value and m key streams."""
+    m = c["linear_num_householder"]
+    vh, kd, vd = c["linear_num_value_heads"], c["linear_key_head_dim"], c["linear_value_head_dim"]
+    kh = c["linear_num_key_heads"]
+    channels = (m + 1) * kh * c["linear_key_head_dim"] + m * vh * vd
+    ssm = vh * kd * vd
+    return ssm, channels * (c["linear_conv_kernel_dim"] - 1)
+
+
+def loop_passes(c: dict[str, Any]) -> list[int]:
+    """Times each decoder layer runs per token: ``n_recurrent_loops`` for the shared recurrent
+    block, 1 otherwise (only models with ``model_type == "dory2"``)."""
+    n = c["num_hidden_layers"]
+    if c.get("model_type") != DORY2:
+        return [1] * n
+    first, last = c["n_input_layers"], c["n_input_layers"] + c["n_recurrent_layers"]
+    return [c["n_recurrent_loops"] if first <= i < last else 1 for i in range(n)]
+
+
+def conditioning_params(c: dict[str, Any], i: int) -> int:
+    """Loop-conditioning parameters stored on layer ``i`` (adapter, plus the seam at the first
+    recurrent layer): three ``hidden x cond`` heads with biases, a ``rank x cond`` gate with
+    bias, ``hidden x rank`` up and ``rank x hidden`` down, and the seam's ``hidden x cond`` maps
+    (four with input mixing, three without) with biases."""
+    if c.get("model_type") != DORY2:
+        return 0
+    h, cond, r = c["hidden_size"], c["loop_conditioning_hidden_size"], c["loop_adapter_rank"]
+    n = 0
+    if c["n_input_layers"] <= i < c["num_hidden_layers"]:
+        n += 3 * (h * cond + h) + (r * cond + r) + 2 * r * h
+    if i == c["n_input_layers"]:
+        n += (4 if c.get("loop_input_mixing", False) else 3) * (h * cond + h) + h
+    return n
+
+
+def conditioning_active_params(c: dict[str, Any], passes: list[int]) -> int:
+    """Matmul parameters one token multiplies through loop conditioning: adapters once per pass
+    of their layer; the seam ``loops`` times."""
+    if c.get("model_type") != DORY2:
+        return 0
+    h, cond, r = c["hidden_size"], c["loop_conditioning_hidden_size"], c["loop_adapter_rank"]
+    per = 3 * h * cond + r * cond + 2 * r * h
+    n = 0
+    for i in range(c["n_input_layers"], c["num_hidden_layers"]):
+        n += passes[i] * per
+    n += c["n_recurrent_loops"] * (4 if c.get("loop_input_mixing", False) else 3) * h * cond
+    return int(n)
+
+
+def global_loop_params(c: dict[str, Any]) -> tuple[int, int]:
+    """Model-level loop weights (total, active matmul): the loop conditioner
+    (Linear(2c, c) + bias, Linear(c, c) + bias) and the adaptive-delta state update
+    (Linear(h, h) + bias, one per-channel step parameter); the tensor is stored once, the
+    state update runs with every pass of the recurrent block, the conditioner once per step."""
+    if c.get("model_type") != DORY2:
+        return 0, 0
+    h, cond = c["hidden_size"], c["loop_conditioning_hidden_size"]
+    total = (3 * cond * cond + 2 * cond) + (h * h + 2 * h)
+    active = 3 * cond * cond + h * h
+    return total, active
 
 
 def gdn_state(c: dict[str, Any]) -> tuple[int, int]:
@@ -182,10 +256,27 @@ def _mamba2(c: dict[str, Any]) -> tuple[Counter[str], int, int]:
     return p, 0, p["attn_qkv"] + p["attn_out"]
 
 
+def _gdp_attention(c: dict[str, Any]) -> tuple[Counter[str], int, int]:
+    """Gated DeltaProduct (Dory2; vLLM GatedDeltaProductAttention): in_proj roles z, m values,
+    m keys, q, m betas and a; one depthwise convolution over q, the m keys and the m values;
+    A_log and dt_bias per value head; the gated norm over the value width; out_proj."""
+    h = c["hidden_size"]
+    p: Counter[str] = Counter()
+    kh, vh = c["linear_num_key_heads"], c["linear_num_value_heads"]
+    kd, vd, m = c["linear_key_head_dim"], c["linear_value_head_dim"], c["linear_num_householder"]
+    p["attn_qkv"] += h * ((m + 1) * (vh * vd + kh * kd) + (m + 1) * vh)
+    p["norm"] += ((m + 1) * kh * kd + m * vh * vd) * c["linear_conv_kernel_dim"] + 2 * vh
+    p["norm"] += vh * vd
+    p["attn_out"] += vh * vd * h
+    return p, 0, p["attn_qkv"] + p["attn_out"]
+
+
 def _attention(c: dict[str, Any], mt: str, linear: bool = False) -> tuple[Counter[str], int, int]:
     """(params per layer by class, KV elements per token, attention matmul params) for one layer."""
     h = c["hidden_size"]
     p: Counter[str] = Counter()
+    if linear and mt == DORY2:
+        return _gdp_attention(c)
     if linear:  # Gated DeltaNet: in_proj_qkvz, in_proj_ba, conv1d, A_log, dt_bias, norm, out_proj
         kh, vh = c["linear_num_key_heads"], c["linear_num_value_heads"]
         kd, vd = c["linear_key_head_dim"], c["linear_value_head_dim"]
@@ -258,10 +349,12 @@ def _ffn(c: dict[str, Any], mt: str, moe: bool) -> tuple[Counter[str], int]:
     p: Counter[str] = Counter()
     if not moe:
         i = c["intermediate_size_mlp"] if mt == "llama4" else c["intermediate_size"]
-        mats = 2 if mt == NEMOTRON_H else 3  # Nemotron-H relu²: up and down only
-        p["mlp"] += mats * h * i
+        if mt in (NEMOTRON_H, DORY2):  # relu²: up and down only
+            p["mlp"] += 2 * h * i
+            return p, p["mlp"]
+        p["mlp"] += 3 * h * i  # SwiGLU: gate, up and down
         if c.get("mlp_bias"):
-            p["mlp"] += (mats - 1) * i + h
+            p["mlp"] += 2 * i + h
         return p, p["mlp"]
     if mt in ("mixtral", "gpt_oss"):
         e, ie, shared = c["num_local_experts"], c["intermediate_size"], 0
@@ -306,6 +399,43 @@ def mtp_layers(c: dict[str, Any], mt: str) -> int:
     return int(n) if n is not None else (1 if mt == "qwen3_next" else 0)
 
 
+def _dory2_layer(c: dict[str, Any], i: int) -> tuple[Counter[str], int, int, int, int]:
+    """Dory2 layer ``i``: (params by class incl. loop conditioning, active matmuls, KV elements,
+    recurrent state (ssm, conv) sums). One mixer per layer by ``layer_types``: a relu² MLP has
+    no attention; GDP and attention layers have no dense MLP."""
+    is_mlp = c["layer_types"][i] == "mlp"
+    ap: Counter[str]
+    if is_mlp:
+        ap, kvl, amm = Counter(), 0, 0
+        fp, fa = _ffn(c, DORY2, False)
+    else:
+        ap, kvl, amm = _attention(c, DORY2, c["layer_types"][i] == "linear_attention")
+        fp, fa = Counter(), 0
+    lp = ap + fp + Counter({"norm": c["hidden_size"]})
+    cond = conditioning_params(c, i)
+    if cond:
+        lp["loop_conditioning"] += cond
+    passes = loop_passes(c)[i]
+    if c["layer_types"][i] == "linear_attention":
+        s, cv = gdp_state(c)
+        s, cv = passes * s, passes * cv
+    else:
+        s, cv = 0, 0
+    return lp, passes * (amm + fa), passes * kvl, s, cv
+
+
+def _mtp_params(c: dict[str, Any], mt: str, h: int) -> int:
+    """MTP layer parameters: each MTP layer's attention and FFN plus 5*h vectors and a 2h x h
+    projection; engines share the embedding and LM head."""
+    mtp = 0
+    mtp_moe = mt != "qwen3_5_text"
+    for _ in range(mtp_layers(c, mt)):
+        ap, _, _ = _attention(c, mt)
+        fp, _ = _ffn(c, mt, mtp_moe)
+        mtp += sum(ap.values()) + sum(fp.values()) + 5 * h + 2 * h * h
+    return mtp
+
+
 def summary(c: dict[str, Any]) -> dict[str, Any]:
     """Parameter and KV summary in the same shape as the Rust ``Summary``."""
     raw, c = c, text_config(c)
@@ -333,21 +463,30 @@ def summary(c: dict[str, Any]) -> dict[str, Any]:
             active += la
             kv += lkv
             continue
+        if mt == DORY2:  # looped hybrid: one mixer per layer, loop conditioning and passes
+            lp, la, lkv, s, cv = _dory2_layer(c, i)
+            total += lp
+            active += la
+            kv += lkv
+            ssm, conv = ssm + s, conv + cv
+            continue
         linear = is_linear(c, mt, i)
         ap, kvl, amm = _attention(layer_config(c, mt, i), mt, linear)
         fp, fa = _ffn(c, mt, _is_moe(c, mt, i))
-        total += ap + fp + Counter({"norm": (4 if mt in GEMMA else 2) * h})
+        norm_h = (4 if mt in GEMMA else 2) * h
+        total += ap + fp + Counter({"norm": norm_h})
         active += amm + fa
         kv += kvl
         if linear:
             s, cv = gdn_state(c)
             ssm, conv = ssm + s, conv + cv
-    mtp = 0
-    mtp_moe = mt != "qwen3_5_text"
-    for _ in range(mtp_layers(c, mt)):
-        ap, _, _ = _attention(c, mt)
-        fp, _ = _ffn(c, mt, mtp_moe)
-        mtp += sum(ap.values()) + sum(fp.values()) + 5 * h + 2 * h * h
+    passes = loop_passes(c)
+    active += conditioning_active_params(c, passes) + global_loop_params(c)[1]
+    gparams, _ = global_loop_params(c)
+    if gparams:
+        total["loop_conditioning"] += gparams
+    mtp = _mtp_params(c, mt, h)
+    loop_active = conditioning_active_params(c, passes) + global_loop_params(c)[1]
     v = vision(raw)
     return {
         "total_params": sum(total.values()),
@@ -358,5 +497,8 @@ def summary(c: dict[str, Any]) -> dict[str, Any]:
         "ssm_state_elements": ssm,
         "conv_state_elements": conv,
         "layers": n,
+        "layer_passes": sum(passes),
+        "extra_layer_passes": sum(passes) - n,
+        "loop_active_params": loop_active,
         "vision_params": 0 if v is None else v[0] + v[1],
     }

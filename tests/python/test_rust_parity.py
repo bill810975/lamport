@@ -20,7 +20,7 @@ MODELS = [
     "gpt-oss-20b", "deepseek-v3.2", "llama-4-scout", "qwen3-next-80b-a3b", "qwen3.5-27b",
     "qwen3.5-35b-a3b", "gemma-2-9b", "gemma-3-4b", "gemma-4-31b", "gemma-4-26b-a4b",
     "nemotron-nano-9b-v2", "glm-4.5", "glm-4.5-air", "glm-4.7-flash",
-    "nemotron-3-nano-30b-a3b",
+    "nemotron-3-nano-30b-a3b", "dory2-4b",
 ]  # fmt: skip
 MACHINES = sorted(p.stem for p in (ROOT / "machines").glob("*.yaml"))
 N_CASES = 150
@@ -418,6 +418,29 @@ def test_gemma4_parity(model: str) -> None:
         ref, rust = _reference(c), _rust(c)
         assert isinstance(ref, dict) and isinstance(rust, dict), (ref, rust)
         _close(rust, ref, f"{model} {plan}")
+
+
+@pytest.mark.parametrize("state_format", [None, "fp32"])
+def test_dory2_parity(state_format: str | None) -> None:
+    """Dory2 (looped GDP / GQA / relu2 MLP hybrid): a recurrent-block layer's passes, loop
+    conditioning, per-loop recurrent state and TP all-reduces, with TP, PP, LoRA and the state
+    format: Rust matches the NumPy reference to 1e-9."""
+    path = ROOT / "models" / "dory2-4b" / "config.json"
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    for split in (
+        {"tp": 8, "weight_format": "fp8"},
+        {"tp": 2, "pp": 2, "groups_in_flight": 2, "lora": {"adapters": 4, "rank": 16}},
+        {"tp": 4},
+    ):
+        plan = {**split, "state_format": state_format} if state_format else split
+        c = {
+            "model": "dory2-4b", "machine": "h100x8-nvlink", "cfg": cfg, "plan": plan,
+            "hal": False, "config_path": str(path),
+            "state": {"contexts": [1000.0, 4096.0], "prefill_tokens": 512, "prefill_context": 0},
+        }  # fmt: skip
+        ref, rust = _reference(c), _rust(c)
+        assert isinstance(ref, dict) and isinstance(rust, dict), (ref, rust)
+        _close(rust, ref, f"dory2 {plan}")
 
 
 def test_equal_read_limits_name_the_same_bottleneck(tmp_path: Path) -> None:

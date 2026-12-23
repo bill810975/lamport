@@ -93,6 +93,11 @@ fn tp_units(a: &Attention, f: &Ffn, out: &mut Vec<TpUnit>) {
             key_heads,
             value_heads,
             ..
+        }
+        | Attention::GatedDeltaProduct {
+            key_heads,
+            value_heads,
+            ..
         } => {
             add("linear-attention key heads", key_heads, false, false);
             add("linear-attention value heads", value_heads, false, false);
@@ -159,6 +164,10 @@ pub struct Layer {
     pub conv_state: u64,
     /// Recurrent FLOPs per token (state update and read-out, convolution).
     pub state_flops: u64,
+    /// Times this layer runs per token: `n_recurrent_loops` for a shared recurrent block layer
+    /// (Dory2), 1 otherwise. Weight reads, compute, KV and recurrent-state traffic and
+    /// per-layer overhead repeat with each pass; weights and KV are stored once.
+    pub loops: u32,
     /// LoRA target dimensions of this layer, per unit of adapter rank.
     pub lora: LoraDims,
 }
@@ -202,7 +211,10 @@ fn lora_target_names(spec: &ModelSpec, mlp: bool) -> Vec<&'static str> {
                 }
                 add(&["kv_a_proj_with_mqa", "kv_b_proj", "o_proj"]);
             }
-            Attention::GatedDeltaNet { .. } | Attention::Mamba2 { .. } | Attention::None => {}
+            Attention::GatedDeltaNet { .. }
+            | Attention::GatedDeltaProduct { .. }
+            | Attention::Mamba2 { .. }
+            | Attention::None => {}
         }
         if mlp && let Ffn::Dense { gated, .. } = g.ffn {
             if gated {
@@ -255,7 +267,9 @@ fn lora_dims(a: &Attention, ffn: &Ffn, h: u64, mlp: bool) -> LoraDims {
             d.split += nh * u64::from(v_head_dim); // o's input
             d.full += h; // o's output
         }
-        Attention::GatedDeltaNet { .. } | Attention::Mamba2 { .. } => return d,
+        Attention::GatedDeltaNet { .. }
+        | Attention::GatedDeltaProduct { .. }
+        | Attention::Mamba2 { .. } => return d,
         Attention::None => {}
     }
     if mlp
@@ -400,6 +414,7 @@ impl Layer {
                 tensors,
                 moe: None,
                 lora: LoraDims::default(),
+                loops: 1,
                 ..self.clone()
             },
             Part::Ffn => Layer {
@@ -415,6 +430,7 @@ impl Layer {
                 ssm_state: 0,
                 conv_state: 0,
                 state_flops: 0,
+                loops: 1,
                 lora: LoraDims::default(),
                 ..self.clone()
             },
@@ -562,6 +578,7 @@ fn attention_tensors(a: &Attention, h: u64, out: &mut Vec<Tensor>) -> (u64, u32,
             )
         }
         Attention::GatedDeltaNet { .. } => gdn_tensors(a, h, out),
+        Attention::GatedDeltaProduct { .. } => gdp_tensors(a, h, out),
         Attention::Mamba2 { .. } => mamba2_tensors(a, h, out),
         Attention::None => (0, 0, 0, 0),
     }
@@ -601,6 +618,49 @@ fn gdn_tensors(a: &Attention, h: u64, out: &mut Vec<Tensor>) -> (u64, u32, u64, 
     ));
     out.push(t(TensorClass::Norm, vd, Shard::Replicate));
     out.push(t(TensorClass::AttnOut, vh * vd * h, Shard::Heads));
+    (0, value_heads, 0, 0)
+}
+
+/// Gated DeltaProduct weights (Dory2), sharded as Gated DeltaNet: the projection, convolution
+/// and per-head vectors split by heads; the gated output norm is replicated over the value
+/// width. No KV; recurrent and convolution state per request.
+fn gdp_tensors(a: &Attention, h: u64, out: &mut Vec<Tensor>) -> (u64, u32, u64, u64) {
+    let Attention::GatedDeltaProduct {
+        key_heads,
+        value_heads,
+        key_head_dim,
+        value_head_dim,
+        conv_kernel,
+        householder_steps,
+    } = *a
+    else {
+        return (0, 0, 0, 0);
+    };
+    let t = |class, params, shard| Tensor {
+        class,
+        params,
+        shard,
+        count: 1,
+    };
+    let (kh, vh) = (u64::from(key_heads), u64::from(value_heads));
+    let (kd, vd, m) = (
+        u64::from(key_head_dim),
+        u64::from(value_head_dim),
+        u64::from(householder_steps),
+    );
+    let (key_dim, value_dim) = (kh * kd, vh * vd);
+    out.push(t(
+        TensorClass::AttnQkv,
+        h * ((m + 1) * (value_dim + key_dim) + (m + 1) * vh),
+        Shard::Heads,
+    ));
+    out.push(t(
+        TensorClass::Norm,
+        a.conv_channels() * u64::from(conv_kernel) + 2 * vh,
+        Shard::Heads,
+    ));
+    out.push(t(TensorClass::Norm, value_dim, Shard::Replicate));
+    out.push(t(TensorClass::AttnOut, value_dim * h, Shard::Heads));
     (0, value_heads, 0, 0)
 }
 
@@ -742,6 +802,19 @@ fn ffn_tensors(f: &Ffn, h: u64, out: &mut Vec<Tensor>) -> Option<MoeShape> {
     }
 }
 
+/// Loop-conditioning weights of one layer (Dory2): the adapter, plus the seam at the first
+/// recurrent layer.
+fn push_loop_conditioning(tensors: &mut Vec<Tensor>, params: u64) {
+    if params > 0 {
+        tensors.push(Tensor {
+            class: TensorClass::LoopConditioning,
+            params,
+            shard: Shard::Replicate,
+            count: 1,
+        });
+    }
+}
+
 impl Inventory {
     /// The model's attention half or feed-forward half ([`Part`]), for costing one side of
     /// attention-FFN disaggregation with the unchanged cost model. The FFN half has no
@@ -826,6 +899,7 @@ impl Inventory {
                     Attention::Mla { indexer, .. } => indexer,
                     Attention::Gqa { .. }
                     | Attention::GatedDeltaNet { .. }
+                    | Attention::GatedDeltaProduct { .. }
                     | Attention::Mamba2 { .. }
                     | Attention::None => None,
                 };
@@ -838,6 +912,7 @@ impl Inventory {
                     count: 1,
                 };
                 tensors.push(norm(g.norms() * h));
+                push_loop_conditioning(&mut tensors, g.loop_conditioning);
                 if g.role == LayerRole::Mtp {
                     tensors.push(norm(3 * h));
                     tensors.push(Tensor {
@@ -869,12 +944,25 @@ impl Inventory {
                     ssm_state,
                     conv_state,
                     state_flops: g.attention.state_flops_per_token(),
+                    loops: if g.role == LayerRole::Decoder {
+                        g.loops
+                    } else {
+                        1
+                    },
                 };
                 match g.role {
                     LayerRole::Decoder => layers.push(layer),
                     LayerRole::Mtp => mtp_layers.push(layer),
                 }
             }
+        }
+        if let (Some(ls), Some(first)) = (&spec.loop_state, layers.first_mut()) {
+            first.tensors.push(Tensor {
+                class: TensorClass::LoopConditioning,
+                params: ls.global_params(h),
+                shard: Shard::Replicate,
+                count: 1,
+            });
         }
         Self {
             hidden: h,

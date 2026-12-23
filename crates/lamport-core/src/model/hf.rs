@@ -15,6 +15,7 @@
 //! | Mamba-2 / GQA / relu² MLP or relu² MoE hybrid, one mixer per layer | `nemotron_h` |
 //! | GQA + optional QK norm + dense prefix + MoE + MTP | `glm4_moe` |
 //! | MLA + MoE + MTP | `deepseek_v2`, `deepseek_v3`, `deepseek_v32`, `kimi_k2` (DeepseekV3ForCausalLM), `glm4_moe_lite` |
+//! | Looped Gated DeltaProduct / GQA / relu² MLP hybrid, one mixer per layer | `dory2` |
 
 use std::path::Path;
 
@@ -22,7 +23,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::{
-    Attention, Ffn, Indexer, LayerGroup, LayerRole, ModelSource, ModelSpec, VisionEncoder,
+    Attention, Ffn, Indexer, LayerGroup, LayerRole, LoopState, ModelSource, ModelSpec,
+    VisionEncoder,
 };
 
 /// Largest config accepted, in bytes.
@@ -55,7 +57,7 @@ pub enum SpecError {
     },
 }
 
-const SUPPORTED: &str = "llama, mistral, qwen2, qwen3, gemma2, gemma3, gemma3_text, gemma4, gemma4_unified, gemma4_text, gemma4_unified_text, qwen3_moe, mixtral, llama4, llama4_text, qwen3_next, qwen3_5, qwen3_5_text, qwen3_5_moe, qwen3_5_moe_text, gpt_oss, glm4_moe, glm4_moe_lite, deepseek_v2, deepseek_v3, deepseek_v32, kimi_k2, nemotron_h";
+const SUPPORTED: &str = "llama, mistral, qwen2, qwen3, gemma2, gemma3, gemma3_text, gemma4, gemma4_unified, gemma4_text, gemma4_unified_text, qwen3_moe, mixtral, llama4, llama4_text, qwen3_next, qwen3_5, qwen3_5_text, qwen3_5_moe, qwen3_5_moe_text, gpt_oss, glm4_moe, glm4_moe_lite, deepseek_v2, deepseek_v3, deepseek_v32, kimi_k2, nemotron_h, dory2";
 
 /// The subset of HF config fields the adapters read.
 #[derive(Debug, Default, Deserialize)]
@@ -119,6 +121,7 @@ struct HfConfig {
     linear_key_head_dim: Option<u32>,
     linear_value_head_dim: Option<u32>,
     linear_conv_kernel_dim: Option<u32>,
+    linear_num_householder: Option<u32>,
     attn_output_gate: Option<bool>,
     mtp_num_hidden_layers: Option<u32>,
     // Vision-language models
@@ -147,6 +150,15 @@ struct HfConfig {
     moe_shared_expert_intermediate_size: Option<u32>,
     n_group: Option<u32>,
     topk_group: Option<u32>,
+    // Dory2 (looped Gated DeltaProduct / attention / MLP hybrid)
+    n_input_layers: Option<u32>,
+    n_recurrent_layers: Option<u32>,
+    n_output_layers: Option<u32>,
+    n_recurrent_loops: Option<u32>,
+    loop_conditioning_hidden_size: Option<u32>,
+    loop_conditioning_max_loops: Option<u32>,
+    loop_adapter_rank: Option<u32>,
+    loop_input_mixing: Option<bool>,
 }
 
 /// The vision tower fields of a Gemma 3 config (`vision_config`, a SigLIP model).
@@ -236,6 +248,8 @@ fn group_layers(
                 chunk: None,
                 extra_norms: false,
                 single_norm: false,
+                loop_conditioning: 0,
+                loops: 1,
             }),
         }
     }
@@ -268,10 +282,15 @@ fn spans(c: &HfConfig, mt: &str, n: u32) -> Result<Vec<Span>, SpecError> {
                 "full_attention" => Ok(Span::default()),
                 // Its own attention kind, chosen by the adapter; no window.
                 "linear_attention"
-                    if matches!(mt, "qwen3_next" | "qwen3_5_text" | "qwen3_5_moe_text") =>
+                    if matches!(
+                        mt,
+                        "qwen3_next" | "qwen3_5_text" | "qwen3_5_moe_text" | "dory2"
+                    ) =>
                 {
                     Ok(Span::default())
                 }
+                // Dory2's mixer-free layer (a relu² MLP with its own norm).
+                "mlp" if mt == "dory2" => Ok(Span::default()),
                 "sliding_attention" => width().map(|w| win(Some(w))),
                 "chunked_attention" => chunk().map(|k| Span {
                     window: None,
@@ -1026,6 +1045,187 @@ fn mla_moe(c: &HfConfig, mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool)
     Ok((groups, false))
 }
 
+/// Dory2 (NVIDIA Nemotron-Labs Dory2.0-4B): one mixer per layer by `layer_types` (Gated
+/// DeltaProduct on `linear_attention`, GQA on `full_attention`, relu² MLP on `mlp`), one norm
+/// per layer, and a shared recurrent block `[n_input_layers, n_input_layers +
+/// n_recurrent_layers)` run `n_recurrent_loops` times per token (arXiv:2610.12582).
+fn dory2(c: &HfConfig, _mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool), SpecError> {
+    let types = dory2_blocks(c, k)?;
+    let (kh, vh) = (
+        req(c.linear_num_key_heads, "linear_num_key_heads")?,
+        req(c.linear_num_value_heads, "linear_num_value_heads")?,
+    );
+    if vh % kh != 0 {
+        return Err(SpecError::Field {
+            field: "linear_num_value_heads",
+            message: format!("{vh} is not a multiple of {kh} key heads"),
+        });
+    }
+    let full = k.gqa(false, false, false)?;
+    let gdp = Attention::GatedDeltaProduct {
+        key_heads: kh,
+        value_heads: vh,
+        key_head_dim: req(c.linear_key_head_dim, "linear_key_head_dim")?,
+        value_head_dim: req(c.linear_value_head_dim, "linear_value_head_dim")?,
+        conv_kernel: req(c.linear_conv_kernel_dim, "linear_conv_kernel_dim")?,
+        householder_steps: req(c.linear_num_householder, "linear_num_householder")?,
+    };
+    let mlp = Ffn::Dense {
+        intermediate: req(c.intermediate_size, "intermediate_size")?,
+        bias: false,
+        gated: false,
+    };
+    let mut layers = Vec::with_capacity(k.n_layers as usize);
+    for t in types {
+        let (attention, ffn) = match t.as_str() {
+            "linear_attention" => (gdp, Ffn::None),
+            "full_attention" => (full, Ffn::None),
+            "mlp" => (Attention::None, mlp),
+            other => {
+                return Err(SpecError::Field {
+                    field: "layer_types",
+                    message: format!("unsupported Dory2 layer type {other:?}"),
+                });
+            }
+        };
+        layers.push((attention, ffn));
+    }
+    let mut groups = group_layers(layers, LayerRole::Decoder, 0);
+    for g in &mut groups {
+        g.single_norm = true;
+    }
+    Ok((groups, false))
+}
+
+/// Validate Dory2's block and loop fields: `layer_types` has one entry per layer, the input,
+/// recurrent and output blocks partition `num_hidden_layers`, projections are unbiased, and the
+/// loop-conditioning fields are present.
+fn dory2_blocks<'a>(c: &'a HfConfig, k: &Common) -> Result<&'a Vec<String>, SpecError> {
+    let types = c.layer_types.as_ref().ok_or(SpecError::Field {
+        field: "layer_types",
+        message: "missing".into(),
+    })?;
+    if types.len() != k.n_layers as usize {
+        return Err(SpecError::Field {
+            field: "layer_types",
+            message: format!("{} entries for {} layers", types.len(), k.n_layers),
+        });
+    }
+    let n_in = req(c.n_input_layers, "n_input_layers")?;
+    let n_rec = req(c.n_recurrent_layers, "n_recurrent_layers")?;
+    let n_out = req(c.n_output_layers, "n_output_layers")?;
+    if n_in + n_rec + n_out != k.n_layers {
+        return Err(SpecError::Field {
+            field: "n_input_layers",
+            message: format!(
+                "n_input_layers + n_recurrent_layers + n_output_layers = {} != num_hidden_layers = {}",
+                n_in + n_rec + n_out,
+                k.n_layers
+            ),
+        });
+    }
+    req(c.n_recurrent_loops, "n_recurrent_loops")?;
+    if c.attention_bias.unwrap_or(false) || c.mlp_bias.unwrap_or(false) {
+        return Err(SpecError::Field {
+            field: "attention_bias",
+            message: "Dory2 projections are not biased".into(),
+        });
+    }
+    req(
+        c.loop_conditioning_hidden_size,
+        "loop_conditioning_hidden_size",
+    )?;
+    req(c.loop_conditioning_max_loops, "loop_conditioning_max_loops")?;
+    req(c.loop_adapter_rank, "loop_adapter_rank")?;
+    c.loop_input_mixing.ok_or(SpecError::Field {
+        field: "loop_input_mixing",
+        message: "missing".into(),
+    })?;
+    Ok(types)
+}
+
+/// Loop state and per-group loop parameters for a model that loops (Dory2): None and the groups
+/// unchanged otherwise.
+fn apply_loops(
+    c: &HfConfig,
+    mt: &str,
+    groups: Vec<LayerGroup>,
+    hidden: u32,
+    n_layers: u32,
+) -> Result<(Vec<LayerGroup>, Option<LoopState>), SpecError> {
+    if mt != "dory2" {
+        return Ok((groups, None));
+    }
+    let ls = dory2_loop_state(c)?;
+    let groups = split_for_loops(groups, &ls, u64::from(hidden), n_layers);
+    Ok((groups, Some(ls)))
+}
+
+/// Dory2's loop state from the config.
+fn dory2_loop_state(c: &HfConfig) -> Result<LoopState, SpecError> {
+    let n_in = req(c.n_input_layers, "n_input_layers")?;
+    let n_rec = req(c.n_recurrent_layers, "n_recurrent_layers")?;
+    Ok(LoopState {
+        first_layer: n_in,
+        last_layer: n_in + n_rec,
+        loops: req(c.n_recurrent_loops, "n_recurrent_loops")?,
+        cond_hidden: req(
+            c.loop_conditioning_hidden_size,
+            "loop_conditioning_hidden_size",
+        )?,
+        adapter_rank: req(c.loop_adapter_rank, "loop_adapter_rank")?,
+        input_mixing: c.loop_input_mixing.ok_or(SpecError::Field {
+            field: "loop_input_mixing",
+            message: "missing".into(),
+        })?,
+        max_loops: req(c.loop_conditioning_max_loops, "loop_conditioning_max_loops")?,
+    })
+}
+
+/// Split decoder groups so each group's layers share one adapter size and pass count: the seam
+/// layer and the recurrent block's layers (which loop) differ from their neighbours.
+fn split_for_loops(
+    groups: Vec<LayerGroup>,
+    ls: &LoopState,
+    hidden: u64,
+    n: u32,
+) -> Vec<LayerGroup> {
+    let mut split: Vec<LayerGroup> = Vec::new();
+    for g in groups {
+        if g.role != LayerRole::Decoder {
+            split.push(g);
+            continue;
+        }
+        for i in g.start..g.end {
+            let cond = ls.conditioning_params(i, hidden, n);
+            let loops = ls.passes(i);
+            if let Some(p) = split.last_mut()
+                && p.role == g.role
+                && p.attention == g.attention
+                && p.ffn == g.ffn
+                && p.extra_norms == g.extra_norms
+                && p.single_norm == g.single_norm
+                && p.window == g.window
+                && p.chunk == g.chunk
+                && p.loop_conditioning == cond
+                && p.loops == loops
+                && p.end == i
+            {
+                p.end = i + 1;
+                continue;
+            }
+            split.push(LayerGroup {
+                start: i,
+                end: i + 1,
+                loop_conditioning: cond,
+                loops,
+                ..g
+            });
+        }
+    }
+    split
+}
+
 impl ModelSpec {
     /// Build a spec from config JSON text.
     ///
@@ -1115,12 +1315,14 @@ impl ModelSpec {
             "glm4_moe" => glm4_moe,
             "deepseek_v2" | "deepseek_v3" | "deepseek_v32" | "kimi_k2" | "glm4_moe_lite" => mla_moe,
             "nemotron_h" => nemotron_h,
+            "dory2" => dory2,
             _ => return Err(SpecError::Unsupported(model_type)),
         };
         let common = Common::from_config(&c)?;
         let (hidden, vocab) = (common.hidden, req(c.vocab_size, "vocab_size")?);
         let (groups, tied_default) = adapter(&c, mt, &common)?;
         let groups = with_spans(groups, &spans(&c, mt, common.n_layers)?);
+        let (groups, loop_state) = apply_loops(&c, mt, groups, hidden, common.n_layers)?;
 
         Ok(ModelSpec {
             name: name.to_owned(),
@@ -1128,6 +1330,7 @@ impl ModelSpec {
             vocab,
             tied_embeddings: c.tie_word_embeddings.unwrap_or(tied_default),
             groups,
+            loop_state,
             vision,
             source: ModelSource {
                 model_type,
