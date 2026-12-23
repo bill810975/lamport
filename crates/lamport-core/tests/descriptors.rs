@@ -24,6 +24,9 @@ fn units(ds: &[Descriptor]) -> Vec<(&'static str, u32, bool, bool)> {
     let mut out = Vec::new();
     for d in ds.iter().filter(|d| d.role != Role::Vision) {
         let width = u32::try_from(d.parts[0]).unwrap();
+        if d.heads.groups > 0 {
+            out.push(("output groups", d.heads.groups, false, false));
+        }
         match d.primitive {
             Primitive::Qkv => {
                 out.push(("query heads", d.heads.q, false, false));

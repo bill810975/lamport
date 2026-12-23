@@ -260,8 +260,16 @@ const CONFIG_NAMES: [(&str, Ty); 7] = [
     ("nnodes", Ty::Int),
     ("redundant", Ty::Int),
 ];
-const DESCRIPTOR_NAMES: [&str; 8] = [
-    "group", "part", "in_dim", "heads.q", "heads.kv", "experts", "quant.n", "quant.k",
+const DESCRIPTOR_NAMES: [&str; 9] = [
+    "group",
+    "part",
+    "in_dim",
+    "heads.q",
+    "heads.kv",
+    "heads.groups",
+    "experts",
+    "quant.n",
+    "quant.k",
 ];
 
 fn config_ty(n: &str) -> Option<Ty> {
@@ -446,6 +454,7 @@ pub(crate) struct Override {
     pub(crate) in_dim: Option<u64>,
     pub(crate) heads_q: Option<u64>,
     pub(crate) heads_kv: Option<u64>,
+    pub(crate) heads_groups: Option<u64>,
 }
 
 /// Evaluate one rule on one descriptor: `Ok(true)` when it holds.
@@ -472,6 +481,7 @@ pub(crate) fn check_rule(
                     "in_dim" => ov.in_dim.unwrap_or(d.in_dim),
                     "heads.q" => ov.heads_q.unwrap_or(u64::from(d.heads.q)),
                     "heads.kv" => ov.heads_kv.unwrap_or(u64::from(d.heads.kv)),
+                    "heads.groups" => ov.heads_groups.unwrap_or(u64::from(d.heads.groups)),
                     "experts" => u64::from(d.experts),
                     "quant.n" => qn,
                     "quant.k" => qk,

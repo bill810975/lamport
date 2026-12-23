@@ -29,6 +29,7 @@ from lamport.reference.model import (
     NEMOTRON_H,
     QWEN3_HYBRID,
     TIED_BY_DEFAULT,
+    V4,
     _is_moe,
     gdn_state,
     is_linear,
@@ -38,6 +39,8 @@ from lamport.reference.model import (
     mtp_layers,
     nemotron_h_pattern,
     text_config,
+    v4_compressed,
+    v4_indexer,
     vision,
 )
 
@@ -63,6 +66,7 @@ class Moe:
     params_per_expert: int
     shared_params: int
     intermediate: int
+    hash_routed: bool = False
 
 
 @dataclass(frozen=True)
@@ -88,41 +92,118 @@ class Layer:
     # LoRA targets: (in, out, sharding) per targeted linear; sharding "col" (B's output rows
     # split by TP), "kv" (output split by KV heads), "row" (A's input split), "rep" (neither).
     lora: tuple[tuple[int, int, str], ...] = ()
+    # DeepSeek-V4 compressed cache (CSA / HCA): ratio tokens pooled into one cache entry above
+    # the window, overlapping windows (CSA), the entry width (head_dim) and the indexer key
+    # width (index_head_dim on indexer layers, else 0). None = per-token cache.
+    compressed: tuple[int, bool, int, int] | None = None
+
+
+def _compressed_entries(layer: Layer, c: Any) -> Any:
+    """Compressed entries stored at context ``c``: one per full ``ratio`` tokens from token 0."""
+    c = np.asarray(c, dtype=float)
+    if layer.compressed is None:
+        return np.zeros_like(c)
+    ratio = float(layer.compressed[0])
+    return np.floor(np.maximum(c, 0.0) / ratio)
+
+
+def _compressed_read_entries(layer: Layer, c: Any) -> Any:
+    """Compressed entries a query at context ``c`` attends to: top-``topk`` on CSA, all on HCA."""
+    entries = _compressed_entries(layer, c)
+    if layer.compressed is None or layer.topk is None:
+        return entries
+    return np.minimum(entries, float(layer.topk))
+
+
+def _index_read_tokens(layer: Layer, c: Any) -> Any:
+    """Indexer keys a query at context ``c`` scores, in cache entries: every cached token for
+    DeepSeek-V3.2; every compressed entry for DeepSeek-V4 CSA; none for V4 HCA/window-only."""
+    c = np.asarray(c, dtype=float)
+    if layer.compressed is not None:
+        return _compressed_entries(layer, c) if layer.topk is not None else np.zeros_like(c)
+    return c
+
+
+def _main_stored_entries(layer: Layer, c: Any) -> Any:
+    c = np.asarray(c, dtype=float)
+    capped = c
+    for cap in (layer.window, layer.chunk):
+        if cap is not None:
+            capped = np.minimum(capped, float(cap))
+    return capped + _compressed_entries(layer, c)
 
 
 def eff_tokens(layer: Layer, ctx: Any) -> float:
-    """Total tokens ``layer`` stores for requests at contexts ``ctx``: window-capped; a chunked
-    layer holds each request's peak, one full chunk."""
-    c = np.asarray(ctx, dtype=float)
-    for cap in (layer.window, layer.chunk):
-        if cap is not None:
-            c = np.minimum(c, float(cap))
-    return float(np.sum(c))
+    """Main cache entries ``layer`` stores for requests at contexts ``ctx``: window-capped tokens
+    plus the compressed entries of DeepSeek-V4."""
+    return float(np.sum(_main_stored_entries(layer, np.asarray(ctx, dtype=float))))
 
 
 def read_tokens(layer: Layer, ctx: Any) -> float:
-    """Tokens whose main KV ``layer`` reads and attends to: window- and top-k-capped; for
-    chunked attention the ``c mod chunk`` tokens of the current chunk."""
+    """Main cache entries ``layer`` reads and attends to: window- and top-k-capped; for chunked
+    attention the ``c mod chunk`` tokens of the current chunk; with a compressed cache (DeepSeek-
+    V4) the window in full plus the compressed entries it attends to."""
     c = np.asarray(ctx, dtype=float)
     if layer.chunk is not None:
         return float(np.sum(np.mod(c, float(layer.chunk))))
+    if layer.compressed is not None:
+        w = np.minimum(c, float(layer.window or 0)) if layer.window is not None else c
+        return float(np.sum(w + _compressed_read_entries(layer, c)))
     for cap in (layer.window, layer.topk):
         if cap is not None:
             c = np.minimum(c, float(cap))
     return float(np.sum(c))
 
 
-def kv_read_elements(layer: Layer, ctx: Any) -> float:
-    """KV elements ``layer`` reads for requests at ``ctx``: the main KV of the attended
-    tokens plus the indexer keys of every token."""
-    main = layer.kv_elements_per_token - layer.index_kv
-    return read_tokens(layer, ctx) * main + float(np.sum(ctx)) * layer.index_kv
+def stored_kv_elements(layer: Layer, c: Any) -> Any:
+    """KV elements one request stores in ``layer`` at context ``c``: main cache entries times the
+    main entry width, plus the indexer's compressed keys on CSA layers."""
+    c = np.asarray(c, dtype=float)
+    if layer.compressed is not None:
+        main = layer.kv_elements_per_token - layer.index_kv
+        return (
+            _main_stored_entries(layer, c) * main + _compressed_entries(layer, c) * layer.index_kv
+        )
+    return _main_stored_entries(layer, c) * layer.kv_elements_per_token
+
+
+def index_prefill_queries(layer: Layer, n: float, c0: float) -> float:
+    """Indexer entries a prefill chunk of ``n`` tokens after ``c0`` cached ones scores: the
+    integral of the compressed entries over the chunk on a V4 CSA layer; every query scores the
+    tokens before it on DeepSeek-V3.2; 0 on layers without an indexer."""
+    if layer.compressed is not None:
+        if layer.topk is None:
+            return 0.0
+        r = float(layer.compressed[0])
+
+        def f(t: float) -> float:
+            if t <= 0.0:
+                return 0.0
+            m = math.floor(t / r)
+            return r * m * (m - 1.0) / 2.0 + m * (t - m * r)
+
+        return f(c0 + n) - f(c0)
+    return n * c0 + n * n / 2.0
 
 
 def state_bytes(layer: Layer, ssm_bytes: float) -> float:
     """Recurrent-state bytes one request holds in ``layer``: the SSM state at ``ssm_bytes`` per
     element, the convolution state in BF16."""
     return layer.ssm_state * ssm_bytes + layer.conv_state * 2.0
+
+
+def kv_read_elements(layer: Layer, ctx: Any) -> float:
+    """KV elements ``layer`` reads for requests at ``ctx``: the main KV of the attended entries
+    plus the indexer keys (of every token on DeepSeek-V3.2; of every compressed entry on
+    DeepSeek-V4's CSA layers)."""
+    main = layer.kv_elements_per_token - layer.index_kv
+    if layer.compressed is not None:
+        return (
+            read_tokens(layer, ctx) * main
+            + float(np.sum(_index_read_tokens(layer, np.asarray(ctx, dtype=float))))
+            * layer.index_kv
+        )
+    return read_tokens(layer, ctx) * main + float(np.sum(ctx)) * layer.index_kv
 
 
 def kv_read_bytes(
@@ -141,16 +222,21 @@ def kv_read_bytes(
 
 def stored_bytes(layer: Layer, ranks: Sequence[Any], state: Any, kvb: float, sb: float) -> float:
     """KV and state bytes ``layer`` keeps on the busiest DP rank (before the TP share): its
-    requests' (windowed) KV and one state each, plus the prefill in progress."""
-    st, kv_tok = state_bytes(layer, sb), layer.kv_elements_per_token * kvb
-    busiest = max(eff_tokens(layer, r) * kv_tok + len(r) * st for r in ranks)
-    prefill = eff_tokens(layer, [state.prefill_context + state.prefill_tokens]) * kv_tok
+    requests' (windowed/compressed) KV and one state each, plus the prefill in progress."""
+    st = state_bytes(layer, sb)
+    busiest = max(
+        float(np.sum(stored_kv_elements(layer, np.asarray(r, dtype=float)))) * kvb + len(r) * st
+        for r in ranks
+    )
+    prefill_ctx = state.prefill_context + state.prefill_tokens
+    prefill = float(np.sum(stored_kv_elements(layer, np.array([prefill_ctx], dtype=float)))) * kvb
     return busiest + (st if state.prefill_tokens > 0 else 0.0) + prefill
 
 
 def prefill_pairs(layer: Layer, n: float, c0: float) -> float:
     """Query-key pairs of a prefill chunk of ``n`` tokens after ``c0`` cached ones: the integral
-    of ``min(c0 + x, w)`` over ``x`` in ``[0, n]`` (of ``(c0 + x) mod chunk`` when chunked)."""
+    of the attended entries over ``x`` in ``[0, n]`` (chunked layers use ``(c0+x) mod chunk``;
+    compressed layers add the window and compressed-entry reads)."""
     if layer.chunk is not None:
         k = float(layer.chunk)
 
@@ -158,6 +244,27 @@ def prefill_pairs(layer: Layer, n: float, c0: float) -> float:
             return math.floor(t / k) * k * k / 2.0 + (t % k) ** 2 / 2.0
 
         return f(c0 + n) - f(c0)
+    if layer.compressed is not None:
+        w = float(layer.window or 0)
+
+        def int_min(t: float) -> float:
+            return t * t / 2.0 if t <= w else w * w / 2.0 + (t - w) * w
+
+        r = float(layer.compressed[0])
+
+        def int_floor(t: float) -> float:
+            if t <= 0.0:
+                return 0.0
+            m = math.floor(t / r)
+            return r * m * (m - 1.0) / 2.0 + m * (t - m * r)
+
+        def int_comp(t: float) -> float:
+            if layer.topk is None:
+                return int_floor(t)
+            cap = float(layer.topk) * r
+            return int_floor(t) if t <= cap else int_floor(cap) + float(layer.topk) * (t - cap)
+
+        return (int_min(c0 + n) - int_min(c0)) + (int_comp(c0 + n) - int_comp(c0))
     caps = [x for x in (layer.window, layer.topk) if x is not None]
     if not caps or c0 + n <= min(caps):
         return n * c0 + n * n / 2.0
@@ -182,7 +289,7 @@ def tp_admits(u: TpUnit, tp: int, expert_parallel: bool) -> bool:
     return n % tp == 0 or (replicable and tp % n == 0)
 
 
-def tp_units(
+def tp_units(  # noqa: PLR0912
     c: dict[str, Any], mt: str, i: int, *, moe: bool, mtp: bool, linear: bool
 ) -> list[TpUnit]:
     """Layer ``i``'s whole-unit dimensions: attention heads by variant, then the feed-forward
@@ -224,6 +331,12 @@ def tp_units(
                 ("linear-attention key heads", a["linear_num_key_heads"], False, False),
                 ("linear-attention value heads", a["linear_num_value_heads"], False, False),
             ]
+    elif mt == V4:
+        # DeepSeek-V4: query heads (wq_b; vLLM attention.py asserts n_heads % tp == 0) and output
+        # groups (wo_a; vLLM grouped_wo_a.py divides n_groups by tp, and the inference code and
+        # SGLang view wo_a by n_groups // tp). The compressors are replicated.
+        out.append(("query heads", a["num_attention_heads"], False, False))
+        out.append(("output groups", a["o_groups"], False, False))
     elif mt.startswith("deepseek") or mt in ("glm4_moe_lite", KIMI_LINEAR):
         out.append(("query heads", a["num_attention_heads"], False, False))
     else:
@@ -232,7 +345,7 @@ def tp_units(
             ("query heads", nh, False, False),
             ("KV heads", a.get("num_key_value_heads") or nh, True, False),
         ]
-    _, m = _ffn(c, mt, moe)
+    _, m = _ffn(c, mt, moe, i)
     if m is None:
         i_mlp = c["intermediate_size_mlp"] if mt == "llama4" else c["intermediate_size"]
         out.append(("MLP intermediate", i_mlp, False, False))
@@ -292,6 +405,8 @@ def _attention(
             Tensor("attn_out", vh * vd * h, "heads"),
         ]
         return gdn, 0, vh, 0, 0
+    if mt == V4:
+        return _v4_attention(c, linear)
     if mt.startswith("deepseek") or mt in ("glm4_moe_lite", KIMI_LINEAR):
         nope, rope, v = c["qk_nope_head_dim"], c["qk_rope_head_dim"], c["v_head_dim"]
         kvl = c["kv_lora_rank"]
@@ -339,6 +454,47 @@ def _attention(
     return t, 2 * nkv * d, nkv, 4 * nh * d, 4 * nh * d
 
 
+def _v4_attention(c: dict[str, Any], ratio: int) -> tuple[list[Tensor], int, int, int, int]:
+    """DeepSeek-V4 attention (``ratio`` = the layer's ``compress_ratio``; 0 = window only):
+    query down/up projections, a head_dim-wide key/value from hidden, an output sink per head,
+    grouped low-rank output (wo_a column-parallel over heads, wo_b row-parallel), and when
+    ``ratio`` > 0 the KV compressor (replicated) and, on ratio-4 layers, the lightning indexer
+    with its own key compressor (replicated). ``kv_elements_per_token`` is the width of one
+    cache entry (head_dim) plus the indexer key (index_head_dim)."""
+    h, nh = c["hidden_size"], c["num_attention_heads"]
+    hd, rope = c["head_dim"], c["qk_rope_head_dim"]
+    ql = c.get("q_lora_rank") or 0
+    og, ol = c["o_groups"], c["o_lora_rank"]
+    t: list[Tensor] = [
+        Tensor("attn_qkv", h * ql, "replicate"),
+        Tensor("norm", ql, "replicate"),
+        Tensor("attn_qkv", ql * nh * hd, "heads"),
+        Tensor("attn_qkv", h * hd, "replicate"),  # wkv: one head_dim-wide entry
+        Tensor("norm", hd + nh, "replicate"),  # kv_norm, attention sinks
+        Tensor("attn_out", nh * hd * ol, "heads"),  # wo_a, head-major
+        Tensor("attn_out", og * ol * h, "heads"),  # wo_b, row-parallel
+    ]
+    kv_elems = hd
+    if ratio:
+        coff = 1 + int(ratio == 4)
+        t += [
+            Tensor("attn_qkv", 2 * h * coff * hd, "replicate"),
+            Tensor("norm", ratio * coff * hd + hd, "replicate"),
+        ]
+        if ratio == 4 and 4 in c["compress_ratios"]:
+            ih, idim = c["index_n_heads"], c["index_head_dim"]
+            t += [
+                Tensor("attn_qkv", ql * ih * idim + h * ih + 2 * h * coff * idim, "replicate"),
+                Tensor("norm", ratio * coff * idim + idim, "replicate"),
+            ]
+            kv_elems += idim
+    # Attention runs over head_dim-wide entries (rope on the last rope dims), like MLA over its
+    # latent: decode absorbed 2·nh·(2·head_dim + rope), prefill 2·nh·(head_dim + head_dim).
+    dec = 2 * nh * (2 * hd + rope)
+    pre = 2 * nh * (hd + hd)
+    return t, kv_elems, 0, dec, pre
+
+
 def _mamba2(c: dict[str, Any]) -> tuple[list[Tensor], int, int]:
     """Mamba-2 weights, sharded as Gated DeltaNet: projections, convolution, per-head vectors
     and the gated norm split by heads; B and C (projection and convolution) split by groups,
@@ -365,7 +521,7 @@ def _mamba2(c: dict[str, Any]) -> tuple[list[Tensor], int, int]:
 
 
 def _ffn(  # noqa: PLR0912
-    c: dict[str, Any], mt: str, moe: bool
+    c: dict[str, Any], mt: str, moe: bool, layer: int = 0
 ) -> tuple[list[Tensor], Moe | None]:
     h = c["hidden_size"]
     if not moe:
@@ -397,7 +553,11 @@ def _ffn(  # noqa: PLR0912
     per = mats * h * ie + ((2 * ie + h) if mt == "gpt_oss" else 0)
     t = [Tensor("expert", per, "expert", count=e), Tensor("router", h * e, "replicate")]
     # Nemotron-H's router bias is a buffer, not a parameter: left out, as in the Rust adapter.
-    if mt != NEMOTRON_H and (
+    hash_routed = mt == V4 and layer < c.get("num_hash_layers", 0)
+    if hash_routed:
+        # DeepSeek-V4 hash layers route by the stored tid2eid table and have no router bias.
+        t.append(Tensor("hash_table", c["vocab_size"] * c["num_experts_per_tok"], "replicate"))
+    elif mt != NEMOTRON_H and (
         c.get("topk_method") == "noaux_tc"
         or mt in ("gpt_oss", "glm4_moe", "glm4_moe_lite", KIMI_LINEAR)
     ):
@@ -413,7 +573,7 @@ def _ffn(  # noqa: PLR0912
         k = c["num_experts_per_token"]
     else:
         k = c["top_k_experts"] if mt == "gemma4_text" else c["num_experts_per_tok"]
-    return t, Moe(e, k, per, mats * h * shared, ie)
+    return t, Moe(e, k, per, mats * h * shared, ie, hash_routed)
 
 
 def _typed_spans(
@@ -507,8 +667,10 @@ def _layer(
     linear: bool = False,
 ) -> Layer:
     h = c["hidden_size"]
+    if mt == V4:
+        return _v4_layer(c, i, mtp, window=window)
     at, kv, kvh, dec, pre = _attention(layer_config(c, mt, i) if not mtp else c, mt, linear)
-    ft, m = _ffn(c, mt, moe)
+    ft, m = _ffn(c, mt, moe, i)
     extra = [Tensor("norm", (4 if mt in GEMMA else 2) * h, "replicate")]
     if mtp:
         extra += [Tensor("norm", 3 * h, "replicate"), Tensor("mtp_proj", 2 * h * h, "replicate")]
@@ -536,6 +698,32 @@ def _layer(
                  topk=topk, index_kv=idim, index_flops=2 * ih * (idim + 1))  # fmt: skip
 
 
+def _v4_layer(c: dict[str, Any], i: int, mtp: bool, *, window: int | None = None) -> Layer:
+    """A DeepSeek-V4 layer: the decoder layer ``i`` (or an MTP layer, index >= layers, when ``mtp``;
+    ``compress_ratios`` has one entry per decoder and MTP layer: the MTP layer's last entry, 0 in
+    the shipped checkpoints, is read the same way)."""
+    h = c["hidden_size"]
+    if window is None:
+        window = c.get("sliding_window")
+    comp = v4_compressed(c, i)
+    ratio = comp[0] if comp else 0
+    at, kv, kvh, dec, pre = _v4_attention(c, ratio)
+    ft, m = _ffn(c, V4, True, i)
+    extra = [Tensor("norm", 2 * h, "replicate")]
+    if mtp:
+        extra += [Tensor("norm", 3 * h, "replicate"), Tensor("mtp_proj", 2 * h * h, "replicate")]
+    indexer = ratio == 4 and v4_indexer(c)
+    if comp is None:
+        return Layer(i, tuple(at + ft + extra), kv, kvh, dec, pre, m, mtp, window)
+    return Layer(
+        i, tuple(at + ft + extra), kv, kvh, dec, pre, m, mtp, window,
+        topk=(c["index_topk"] if indexer else None),
+        index_kv=(comp[3] if indexer else 0),
+        index_flops=(2 * c["index_n_heads"] * (c["index_head_dim"] + 1) if indexer else 0),
+        compressed=comp,
+    )  # fmt: skip
+
+
 def lora_targets(
     c: dict[str, Any], mt: str, linear: bool, moe: bool, mlp: bool, *, attention: bool = True
 ) -> tuple[tuple[int, int, str], ...]:
@@ -554,7 +742,13 @@ def lora_targets(
             return ((h, nh * d, "col"), (h, nkv * d, "kv"), (h, nkv * d, "kv"), (nh * d, h, "row"))
         i = c["intermediate_size"]
         return ((h, i, "col"), (i, h, "row")) if mlp else ()
-    if mt.startswith("deepseek") or mt in ("glm4_moe_lite", KIMI_LINEAR):
+    if mt == V4:
+        ql = c.get("q_lora_rank") or 0
+        hd = c["head_dim"]
+        out += [(h, ql, "rep"), (ql, nh * hd, "col"), (h, hd, "rep")]
+        out += [(nh * hd // c["o_groups"], c["o_groups"] * c["o_lora_rank"], "col"),
+                (c["o_groups"] * c["o_lora_rank"], h, "row")]  # fmt: skip
+    elif mt.startswith("deepseek") or mt in ("glm4_moe_lite", KIMI_LINEAR):
         nope, rope, v = c["qk_nope_head_dim"], c["qk_rope_head_dim"], c["v_head_dim"]
         kvl = c["kv_lora_rank"]
         if c.get("q_lora_rank"):

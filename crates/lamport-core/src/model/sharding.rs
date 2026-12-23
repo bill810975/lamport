@@ -82,6 +82,8 @@ pub struct Heads {
     pub q: u32,
     /// KV heads (QKV); value heads (GDN); groups (Mamba-2). 0 if none.
     pub kv: u32,
+    /// Output groups of a grouped low-rank output projection (DeepSeek-V4 `o_groups`).
+    pub groups: u32,
 }
 
 /// One tensor group's sharding.
@@ -178,6 +180,7 @@ pub fn descriptors(spec: &ModelSpec, facts: &CheckpointFacts) -> Vec<Descriptor>
                 let hd = Heads {
                     q: heads,
                     kv: kv_heads,
+                    ..Heads::default()
                 };
                 b.push(
                     gi,
@@ -199,54 +202,127 @@ pub fn descriptors(spec: &ModelSpec, facts: &CheckpointFacts) -> Vec<Descriptor>
                 qk_nope_head_dim,
                 qk_rope_head_dim,
                 v_head_dim,
+                out_lora,
                 ..
             } => {
                 let n = u64::from(heads);
-                let qk = u64::from(qk_nope_head_dim + qk_rope_head_dim);
-                let hd = Heads { q: heads, kv: 0 };
-                let q_in = if let Some(r) = q_lora_rank {
-                    let r = u64::from(r);
+                let kvl = u64::from(kv_lora_rank);
+                if let Some(ol) = out_lora {
+                    let q_in = if let Some(r) = q_lora_rank {
+                        let r = u64::from(r);
+                        b.push(
+                            gi,
+                            &at("self_attn.wq_a"),
+                            Replicated,
+                            &[r],
+                            h,
+                            none,
+                            0,
+                            role,
+                        );
+                        r
+                    } else {
+                        h
+                    };
+                    let q = Heads {
+                        q: heads,
+                        ..Heads::default()
+                    };
                     b.push(
                         gi,
-                        &at("self_attn.q_a_proj"),
+                        &at("self_attn.wq_b"),
+                        Column,
+                        &[n * kvl],
+                        q_in,
+                        q,
+                        0,
+                        role,
+                    );
+                    b.push(
+                        gi,
+                        &at("self_attn.wkv"),
                         Replicated,
-                        &[r],
+                        &[kvl],
                         h,
                         none,
                         0,
                         role,
                     );
-                    r
+                    let g = u64::from(ol.groups);
+                    let r = u64::from(ol.rank);
+                    let groups = Heads {
+                        groups: ol.groups,
+                        ..Heads::default()
+                    };
+                    b.push(
+                        gi,
+                        &at("self_attn.wo_a"),
+                        Column,
+                        &[g * r],
+                        n * kvl / g,
+                        groups,
+                        0,
+                        role,
+                    );
+                    b.push(gi, &at("self_attn.wo_b"), Row, &[h], g * r, none, 0, role);
                 } else {
-                    h
-                };
-                b.push(
-                    gi,
-                    &at("self_attn.q_b_proj"),
-                    Column,
-                    &[n * qk],
-                    q_in,
-                    hd,
-                    0,
-                    role,
-                );
-                let latent = u64::from(kv_lora_rank + qk_rope_head_dim);
-                let kva = at("self_attn.kv_a_proj_with_mqa");
-                b.push(gi, &kva, Replicated, &[latent], h, none, 0, role);
-                let kvb = n * u64::from(qk_nope_head_dim + v_head_dim);
-                let kvl = u64::from(kv_lora_rank);
-                b.push(
-                    gi,
-                    &at("self_attn.kv_b_proj"),
-                    Column,
-                    &[kvb],
-                    kvl,
-                    hd,
-                    0,
-                    role,
-                );
-                let o = n * u64::from(v_head_dim);
-                b.push(gi, &at("self_attn.o_proj"), Row, &[h], o, none, 0, role);
+                    let qk = u64::from(qk_nope_head_dim + qk_rope_head_dim);
+                    let hd = Heads {
+                        q: heads,
+                        kv: 0,
+                        groups: 0,
+                    };
+                    let q_in = if let Some(r) = q_lora_rank {
+                        let r = u64::from(r);
+                        b.push(
+                            gi,
+                            &at("self_attn.q_a_proj"),
+                            Replicated,
+                            &[r],
+                            h,
+                            none,
+                            0,
+                            role,
+                        );
+                        r
+                    } else {
+                        h
+                    };
+                    b.push(
+                        gi,
+                        &at("self_attn.q_b_proj"),
+                        Column,
+                        &[n * qk],
+                        q_in,
+                        hd,
+                        0,
+                        role,
+                    );
+                    let latent = kvl + u64::from(qk_rope_head_dim);
+                    b.push(
+                        gi,
+                        &at("self_attn.kv_a_proj_with_mqa"),
+                        Replicated,
+                        &[latent],
+                        h,
+                        none,
+                        0,
+                        role,
+                    );
+                    let kvb = n * u64::from(qk_nope_head_dim + v_head_dim);
+                    b.push(
+                        gi,
+                        &at("self_attn.kv_b_proj"),
+                        Column,
+                        &[kvb],
+                        kvl,
+                        hd,
+                        0,
+                        role,
+                    );
+                    let o = n * u64::from(v_head_dim);
+                    b.push(gi, &at("self_attn.o_proj"), Row, &[h], o, none, 0, role);
+                }
             }
             Attention::GatedDeltaNet {
                 key_heads,
@@ -260,6 +336,7 @@ pub fn descriptors(spec: &ModelSpec, facts: &CheckpointFacts) -> Vec<Descriptor>
                 let hd = Heads {
                     q: key_heads,
                     kv: value_heads,
+                    ..Heads::default()
                 };
                 b.push(
                     gi,
@@ -281,6 +358,7 @@ pub fn descriptors(spec: &ModelSpec, facts: &CheckpointFacts) -> Vec<Descriptor>
                 let hd = Heads {
                     q: heads,
                     kv: heads,
+                    groups: 0,
                 };
                 // q, k and v split by linear-attention heads (KDA reuses the GDN head rule:
                 // num_heads must be divisible by the attention TP size).
@@ -360,6 +438,7 @@ pub fn descriptors(spec: &ModelSpec, facts: &CheckpointFacts) -> Vec<Descriptor>
                 let hd = Heads {
                     q: heads,
                     kv: groups,
+                    ..Heads::default()
                 };
                 let parts = [inner, inner, gn, gn, u64::from(heads)];
                 b.push(gi, &at("mixer.in_proj"), Mamba, &parts, h, hd, 0, role);
@@ -431,6 +510,7 @@ pub fn descriptors(spec: &ModelSpec, facts: &CheckpointFacts) -> Vec<Descriptor>
         let heads = Heads {
             q: vf.heads,
             kv: vf.heads,
+            ..Heads::default()
         };
         let attn = "vision_tower.*.self_attn";
         b.push(
