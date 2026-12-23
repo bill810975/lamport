@@ -230,14 +230,14 @@ Median absolute error (median signed error):
 |---|---|---|---|---|---|---|
 | 8× H100 | 20 | **6%** (+6%) | 60% (+60%) | 44% (−44%) | 21% (−17%) | 5% (−5%) |
 | 8× H200 | 27 | **10%** (+10%) | 67% (+67%) | 43% (−43%) | 25% (−25%) | 8% (−8%) |
-| 8× B200 | 46 | **15%** (−10%) | 64% (+64%) | 42% (−42%) | 13% (−3%) | 17% (+12%) |
+| 8× B200 | 48 | **7%** (+6%) | 71% (+71%) | 57% (−56%) | 37% (−32%) | 9% (−5%) |
 | 8× MI300X | 29 | **12%** (−4%) | 113% (+113%) | 26% (−21%) | 16% (−1%) | 11% (+5%) |
 | 8× MI325X | 26 | **10%** (−2%) | 105% (+105%) | 21% (−18%) | 14% (+2%) | 10% (+3%) |
-| 8× MI355X | 38 | **10%** (+2%) | 87% (+87%) | 44% (−44%) | 12% (−10%) | 10% (−0%) |
+| 8× MI355X | 38 | **9%** (+3%) | 87% (+87%) | 44% (−44%) | 13% (−12%) | 9% (−2%) |
 
 **What it shows:**
-- **Median absolute throughput error ranges from 6% to 15%** across machines with the public calibrations. Without calibration, median signed error ranges from +60% to +113%.
-- **TTFT under load has a median absolute error of 12–25%** after adding the per-request serving overhead. Median signed error is negative on five machines and +2% on MI325X.
+- **Median absolute throughput error ranges from 6% to 12%** across machines with the public calibrations. Without calibration, median signed error ranges from +60% to +113%.
+- **TTFT under load has a median absolute error of 13–37%** after adding the per-request serving overhead. Median signed error is negative on five machines and +2% on MI325X.
 - For a TTFT-bound `lamport pd` plan, allow a margin or validate with `lamport bench`.
 
 Six runs were skipped because their batch doesn't fit Lamport's KV reserve at that concurrency; the engine queues requests instead.
