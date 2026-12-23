@@ -220,25 +220,102 @@ pub(crate) fn expected_max_normal_from_groups(groups: &[(f64, f64, i32)]) -> f64
     #[allow(clippy::cast_precision_loss)]
     let step = hi / (GRID - 1) as f64;
     let lo = find_tail_start(&active, max_det, hi, step);
-    integrate_from(lo, hi, step, |x| {
-        if x < max_det {
-            return 1.0;
-        }
-        let mut prod = 1.0;
-        for &g in &active {
-            let p = eval_group_phi(g, x);
+    integrate_groups(lo, hi, step, max_det, &active)
+}
+
+fn eval_groups_block(xs: &[f64; LANES], max_det: f64, active: &[Group]) -> [f64; LANES] {
+    let mut prod = [1.0_f64; LANES];
+    let mut one = [false; LANES];
+    for k in 0..LANES {
+        one[k] = xs[k] < max_det;
+    }
+    for g in active {
+        let mut a = [1.0_f64; LANES];
+        let mut any = false;
+        for k in 0..LANES {
+            if one[k] {
+                continue;
+            }
+            let p = eval_group_phi(*g, xs[k]);
             if p >= 1.0 {
                 continue;
             }
             if p == 0.0 {
-                return 1.0;
+                one[k] = true;
+                continue;
             }
-            for _ in 0..g.count {
-                prod *= p;
-            }
+            a[k] = p;
+            any = true;
         }
-        1.0 - prod
-    })
+        if !any {
+            continue;
+        }
+        let (mut p0, mut p1, mut p2, mut p3) = (prod[0], prod[1], prod[2], prod[3]);
+        let (mut p4, mut p5, mut p6, mut p7) = (prod[4], prod[5], prod[6], prod[7]);
+        let (a0, a1, a2, a3) = (a[0], a[1], a[2], a[3]);
+        let (a4, a5, a6, a7) = (a[4], a[5], a[6], a[7]);
+        for _ in 0..g.count {
+            p0 *= a0;
+            p1 *= a1;
+            p2 *= a2;
+            p3 *= a3;
+            p4 *= a4;
+            p5 *= a5;
+            p6 *= a6;
+            p7 *= a7;
+        }
+        prod = [p0, p1, p2, p3, p4, p5, p6, p7];
+    }
+    let mut out = [1.0_f64; LANES];
+    for k in 0..LANES {
+        if !one[k] {
+            out[k] = 1.0 - prod[k];
+        }
+    }
+    out
+}
+
+const LANES: usize = 8;
+
+fn integrate_groups(lo: usize, hi: f64, step: f64, max_det: f64, active: &[Group]) -> f64 {
+    if lo == GRID {
+        let mut total = 0.0;
+        for _ in 1..GRID {
+            total += step;
+        }
+        return total;
+    }
+    let mut total = 0.0;
+    for _ in 1..lo {
+        total += step;
+    }
+    let mut prev = if lo == 0 {
+        let xs = [0.0_f64; LANES];
+        eval_groups_block(&xs, max_det, active)[0]
+    } else {
+        1.0
+    };
+    let mut xs = [hi; LANES];
+    let mut i = lo.max(1);
+    while i < GRID {
+        let n = (GRID - i).min(LANES);
+        for (k, x) in xs.iter_mut().enumerate().take(n) {
+            *x = grid_x(i + k, hi, step);
+        }
+        for x in xs.iter_mut().skip(n) {
+            *x = hi;
+        }
+        let cur = eval_groups_block(&xs, max_det, active);
+        for &curk in cur.iter().take(n) {
+            if prev == 0.0 && curk == 0.0 {
+                return total;
+            }
+            total += f64::midpoint(prev, curk) * step;
+            prev = curk;
+        }
+        i += n;
+    }
+    total
 }
 
 #[cfg(test)]
