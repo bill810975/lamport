@@ -3,9 +3,11 @@
 Usage: ``python experiments/public_calibration/evaluate.py``
 
 For each machine with vLLM points in the InferenceMAX corpus (and each machine with multi-model
-SGLang points across InferenceMAX and ``sglang.yaml``):
+SGLang points across InferenceMAX and ``sglang.yaml``, and each machine with TensorRT-LLM
+points in the InferenceMAX corpus):
 1. fit PARAMS on every usable point and write ``calibrations/public/<machine>.<engine>.calib.yaml``
-   for shipped configurations (``SGLANG_SHIPPED`` gates SGLang shipping; others stay reproducible);
+   for shipped configurations (``SGLANG_SHIPPED`` and ``TRTLLM_SHIPPED`` gate shipping; others
+   stay reproducible);
 2. leave-one-source-out (each benchmark run predicted by a fit to the others);
 3. leave-one-model-out (each model predicted by a fit to the other models: the honest test for
    a deployment of a model nobody has measured);
@@ -14,9 +16,9 @@ SGLang points across InferenceMAX and ``sglang.yaml``):
    and Llama-3.1-405B).
 
 Results: ``results/public_calibration/summary.json`` (vLLM), ``summary_sglang.json`` (SGLang),
-``calibrations/public/index.json`` and Markdown tables on stdout. Points the uncalibrated model
-can't fit in memory (the engine queues requests instead) are excluded from every fit and every
-score, and counted.
+``summary_trtllm.json`` (TensorRT-LLM), ``calibrations/public/index.json`` and Markdown tables
+on stdout. Points the uncalibrated model can't fit in memory (the engine queues requests instead)
+are excluded from every fit and every score, and counted.
 """
 
 from __future__ import annotations
@@ -55,6 +57,11 @@ SGLANG_SHIPPED = frozenset(
 # A100 has one SGLang model (Llama-3.1-70B, one source), so no held-out test: reproducible only. Its
 # external check is NVIDIA NIM's A100 rows (engine not stated), never fitted.
 SGLANG_EXTERNAL = frozenset({"a100x8-nvlink"})
+# B200: DeepSeek-R1, gpt-oss-120b and Llama-3.1-70B, 201 TPOT points from 7 runs (11% run,
+# 14% model). H200: gpt-oss-120b and Llama-3.1-70B, 84 TPOT points from 5 runs (10% run, 18%
+# model).
+TRTLLM_MACHINES = ("b200x8-nvlink", "h200x8-nvlink")
+TRTLLM_SHIPPED = frozenset({"b200x8-nvlink", "h200x8-nvlink"})
 ENGINE = "vllm"
 
 
@@ -210,11 +217,11 @@ def _stage2(
     }
 
 
-def _require_sglang_models(name: str, points: Sequence[public.Point]) -> None:
-    models = {p.model for p in points if p.machine == name and p.engine == "sglang" and _decode(p)}
+def _require_models(name: str, points: Sequence[public.Point], engine: str, label: str) -> None:
+    models = {p.model for p in points if p.machine == name and p.engine == engine and _decode(p)}
     if len(models) < 2:
         raise ValueError(
-            f"{name}: need two SGLang models for held-out scoring. "
+            f"{name}: need two {label} models for held-out scoring. "
             "Refresh the corpus with python experiments/public_calibration/fetch_inferencemax.py."
         )
 
@@ -230,7 +237,9 @@ def evaluate(
     mine = [p for p in fit_pts if p.machine == name and p.engine == engine]
     pts, dropped = _usable([p for p in mine if _decode(p)], pr, sp)
     if ship and engine == "sglang":
-        _require_sglang_models(name, pts)
+        _require_models(name, pts, "sglang", "SGLang")
+    if ship and engine == "trtllm":
+        _require_models(name, pts, "trtllm", "TensorRT-LLM")
     f = public.fit_points(ROOT, name, pts, PARAMS)
     loso = public.leave_one_source_out(ROOT, name, pts, PARAMS)
     f2, ttft = _stage2(name, base, mine, pts, f, ext, _med([h.error for h in loso]))
@@ -380,7 +389,9 @@ def main() -> int:
     sglang_pts = fit_pts + public.load_corpus(CORPUS / "sglang.yaml")
     # Catch stale downloads before overwriting any vLLM files. Recheck after feasibility filtering.
     for name in sorted(SGLANG_SHIPPED):
-        _require_sglang_models(name, sglang_pts)
+        _require_models(name, sglang_pts, "sglang", "SGLang")
+    for name in sorted(TRTLLM_SHIPPED):
+        _require_models(name, fit_pts, "trtllm", "TensorRT-LLM")
     ext = public.load_corpus(CORPUS / "nim.yaml") + public.load_corpus(CORPUS / "amd.yaml")
     rows = [evaluate(m, fit_pts, ext, ENGINE) for m in MACHINES]
     sglang_rows = [
@@ -393,10 +404,18 @@ def main() -> int:
         )
         for m in SGLANG_MACHINES
     ]
+    trtllm_rows = [
+        evaluate(m, fit_pts, [], "trtllm", ship=m in TRTLLM_SHIPPED) for m in TRTLLM_MACHINES
+    ]
     RESULTS.mkdir(parents=True, exist_ok=True)
     (RESULTS / "summary.json").write_bytes(json.dumps(rows, indent=2).encode("utf-8"))
     (RESULTS / "summary_sglang.json").write_bytes(json.dumps(sglang_rows, indent=2).encode("utf-8"))
-    write_index(rows + [r for r in sglang_rows if r["machine"] in SGLANG_SHIPPED])
+    (RESULTS / "summary_trtllm.json").write_bytes(json.dumps(trtllm_rows, indent=2).encode("utf-8"))
+    write_index(
+        rows
+        + [r for r in sglang_rows if r["machine"] in SGLANG_SHIPPED]
+        + [r for r in trtllm_rows if r["machine"] in TRTLLM_SHIPPED]
+    )
     _print_tables(rows)
     print("\nExternal (never fitted): median |error|, calibrated vs uncalibrated")
     for r in rows:
@@ -414,6 +433,7 @@ def main() -> int:
                 f"{_pct(d['calibrated'])} (bias {100 * d['calibrated']['bias']:+.0f}%) vs "
                 f"{_pct(d['uncalibrated'])} (bias {100 * d['uncalibrated']['bias']:+.0f}%)"
             )
+    _print_tables(trtllm_rows, "TensorRT-LLM:")
     return 0
 
 
