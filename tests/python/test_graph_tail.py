@@ -84,22 +84,56 @@ def test_a_graph_link_is_one_fabric() -> None:
 
 
 def test_graph_tail_certifies_the_solves_answer() -> None:
-    """The pairing (H100 prefill, SN40L decode) certifies. Each machine running whole requests
-    on its own is left out: SN40L's own 1-device prefill misses a 300 ms P99 TTFT even at low
-    load, and with routing ties spread (#317) some requests reach it. Four replications: with
-    two, the Student t bound has one degree of freedom and P99s of 128 and 171 ms bound at
-    421 ms."""
+    """The pairing alone (H100 prefill, SN40L decode) certifies. Four replications: with two,
+    the Student t bound has one degree of freedom and P99s of 128 and 171 ms bound at
+    421 ms, above the 300 ms target."""
     hs, _ = _gs()
     gs = graph.GraphSizer.from_hetero(hs, counts={"prefill": 1, "decode": 1})
     gs.pools = [dataclasses.replace(p, serves=(p.id,)) for p in gs.pools]
     gs._options = None
     r = tail.GraphTailPlanner(gs, **{**SMALL, "replications": 4}).run()
     assert r["schema"] == "pd-graph-tail-v1"
-    assert r["analytic"] is not None
+    assert r["candidates"][0]["candidate"] == "the solve's answer"
+    assert r["analytic"] is not None and r["picked"] is not None
     a = r["analytic"]["requests_per_s"]
     assert 0 < r["certified_requests_per_s"] <= 2 * a
+    assert r["certified_requests_per_s"] == max(c["certified_requests_per_s"]
+                                                for c in r["candidates"])  # fmt: skip
     assert r["check"]["accepted"]
-    assert "certified" in tail.graph_report(r)
+    assert "pick:" in tail.graph_report(r)
+
+
+def test_graph_tail_certifies_re_solves_beside_the_answer() -> None:
+    """#322: beside the answer (H100 colocated, SN40L running its own prefill and decode),
+    re-solves without each pool are certified and reported; the pick is the highest
+    certified rate. SN40L alone certifies at no rate (its 1-device prefill misses the
+    300 ms P99 TTFT), and the report says so."""
+    _, gs = _gs()
+    r = tail.GraphTailPlanner(gs, **{**SMALL, "replications": 4, "candidates": 2}).run()
+    first, *rest = r["candidates"]
+    assert first["candidate"] == "the solve's answer"
+    assert [c["candidate"] for c in rest] == ["without the decode pool", "without the prefill pool"]
+    best = max(r["candidates"], key=lambda c: c["certified_requests_per_s"])
+    assert r["picked"] == best["candidate"]
+    assert r["certified_requests_per_s"] == best["certified_requests_per_s"] > 0
+    alone = rest[1]
+    assert alone["certified_requests_per_s"] == 0.0 and alone["check"] is None
+    text = tail.graph_report(r)
+    assert "without the prefill pool" in text and "not accepted down to" in text
+
+
+def test_a_re_solve_leaves_configurations_out() -> None:
+    """``raw(drop=...)`` solves without the dropped configurations, and without the prefill
+    configurations pinned to them; the solution still indexes every configuration."""
+    _, gs = _gs()
+    opts, full = gs.options(), gs.raw()
+    alone = gs.raw(drop=lambda o: o.to is not None)
+    assert full is not None and alone is not None
+    assert all(opts[c["config"]].to is None for c in alone["chosen"])
+    assert alone["requests_per_s"] <= full["requests_per_s"] * (1 + 1e-9)
+    no_decode = gs.raw(drop=lambda o: o.kind == "decode")
+    assert no_decode is not None
+    assert {opts[c["config"]].kind for c in no_decode["chosen"]} <= {"colocated", "disaggregated"}
 
 
 @pytest.mark.parametrize("flags", [["--target-rps", "10"], ["--deployment", "x.json"]])
