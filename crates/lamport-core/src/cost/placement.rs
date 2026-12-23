@@ -379,6 +379,11 @@ enum AggregatedSolve {
     Fallback,
 }
 
+enum LpCornerStage {
+    Infeasible,
+    Solved(Vec<f64>),
+}
+
 /// Active latency paths and valid path-usage masks for one layer type in `Mode::Hal`.
 struct TypeMaskInfo {
     tid: usize,
@@ -399,6 +404,17 @@ struct MaskCols {
 }
 
 pub(crate) type StageMilpCache = HashMap<StageMilpKey, Option<StageSolution>>;
+
+/// Aggregated stage MILPs solved by the two-path LP-corner shortcut (`cfg(test)`).
+#[cfg(test)]
+pub(crate) static TWO_PATH_SOLVED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Two-path shortcut placements whose canonical vertex fell back to the solver's values
+/// (`cfg(test)`).
+#[cfg(test)]
+pub(crate) static STAGE_VERTEX_FALLBACKS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Precomputed placement context for one `(plan_split, padded_state, mode)`, reused across
 /// capacity bounds, LP relaxation, MILP placement, and `rebalance` rounds.
@@ -1448,8 +1464,22 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
         // The aggregated problem is small, so the exact lexicographic solve (decision 0017)
         // runs on it directly.
         let (milp, all_mask_cols, xh_base, xe_base, xd_base, _) = build_pb();
-        let Some((xs, obj_us)) = solve_canonical(&milp, None)? else {
-            return Ok(AggregatedSolve::Solved(None));
+        let (xs, obj_us) = match if IN_REDUCED.with(std::cell::Cell::get) {
+            None
+        } else {
+            self.two_path_lp_corner_stage(&milp)?
+        } {
+            Some(LpCornerStage::Infeasible) => return Ok(AggregatedSolve::Solved(None)),
+            Some(LpCornerStage::Solved(xs)) => {
+                let fun: f64 = milp.time.iter().zip(&xs).map(|(c, v)| c * v).sum();
+                (xs, fun)
+            }
+            None => {
+                let Some((xs, fun)) = solve_canonical(&milp, None)? else {
+                    return Ok(AggregatedSolve::Solved(None));
+                };
+                (xs, fun)
+            }
         };
 
         // Reconstruct per-type layer lists in canonical order (decision 0017): groups that use
@@ -1810,6 +1840,91 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
             draft,
             obj_us,
         }))
+    }
+
+    /// Exact lexicographic optimum (decision 0017) of the aggregated stage MILP on a machine
+    /// with two read paths. The relaxation's value as a function of its fractional integer
+    /// column is the value function of a linear program, hence convex and piecewise linear, so
+    /// its integer optimum is the lower-time floor or ceiling corner; this solves both corner
+    /// LPs and runs [`solve_canonical`]'s canonical tail on the winning time-optimal face.
+    /// Returns `Ok(None)` when the machine is not two-path, the MILP has no integer column, or
+    /// more than one integer column is fractional, leaving the caller to run [`solve_canonical`].
+    #[allow(clippy::too_many_lines, clippy::needless_range_loop)]
+    fn two_path_lp_corner_stage(&self, m: &Milp) -> Result<Option<LpCornerStage>, CostError> {
+        const MAX_FRACTIONAL: usize = 1;
+        if self.cm.mv.num_paths() != 2 || !m.int.iter().any(|&i| i) {
+            return Ok(None);
+        }
+        let _guard = ReducedGuard::new();
+        let cols = m.time.len();
+        let mut relaxed = m.clone();
+        relaxed.relax();
+        let Some(lp) = solve_exact(relaxed.problem(false), false, None)? else {
+            #[cfg(test)]
+            TWO_PATH_SOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(Some(LpCornerStage::Infeasible));
+        };
+        let mut fractional: Vec<usize> = Vec::new();
+        let mut fixed: Vec<(usize, f64)> = Vec::new();
+        for j in 0..cols {
+            if m.int[j] {
+                let v = lp.x[j];
+                let r = v.round();
+                if (v - r).abs() > 1e-9 {
+                    fractional.push(j);
+                } else {
+                    fixed.push((j, r.clamp(m.lo[j], m.hi[j])));
+                }
+            }
+        }
+        if fractional.len() > MAX_FRACTIONAL {
+            return Ok(None);
+        }
+        let eval = |v_int: &[(usize, f64)]| -> Result<Option<Solved>, CostError> {
+            let mut pb = m.clone();
+            for &(j, v) in v_int {
+                pb.fix_column(j, v);
+            }
+            solve_exact(pb.problem(false), false, None)
+        };
+        let time_of = |s: &Solved| -> f64 { m.time.iter().zip(&s.x).map(|(c, v)| c * v).sum() };
+        let corners: Vec<Vec<(usize, f64)>> = if fractional.is_empty() {
+            vec![fixed.clone()]
+        } else {
+            let j = fractional[0];
+            let v = lp.x[j];
+            [v.floor(), v.ceil()]
+                .into_iter()
+                .map(|c| {
+                    let mut a = fixed.clone();
+                    a.push((j, c.clamp(m.lo[j], m.hi[j])));
+                    a
+                })
+                .collect()
+        };
+        let mut best: Option<(f64, Solved)> = None;
+        for c in &corners {
+            if let Some(s) = eval(c)?
+                && best.as_ref().is_none_or(|(t, _)| time_of(&s) < *t)
+            {
+                best = Some((time_of(&s), s));
+            }
+        }
+        let Some((_, timed)) = best else {
+            return Ok(None);
+        };
+        let fail = |what: &str| CostError::Plan(format!("canonical placement: {what}"));
+        let face = m.optimal_face(&timed);
+        let canon = solve_exact(face.problem(true), false, None)?
+            .ok_or_else(|| fail("no placement on the time-optimal face"))?;
+        let xs = exact_vertex(&face, &canon.x).unwrap_or_else(|| {
+            #[cfg(test)]
+            STAGE_VERTEX_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            canon.x.clone()
+        });
+        #[cfg(test)]
+        TWO_PATH_SOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(LpCornerStage::Solved(xs)))
     }
 
     fn solve_stage_milp(
@@ -2352,6 +2467,26 @@ pub(crate) fn solve_canonical(
     Ok(Some((xs, fun)))
 }
 
+thread_local! {
+    /// True while [`PlacementContext::two_path_lp_corner_stage`] runs, so re-entrant aggregated
+    /// stage solves use the full lexicographic path.
+    static IN_REDUCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct ReducedGuard(bool);
+
+impl ReducedGuard {
+    fn new() -> Self {
+        Self(IN_REDUCED.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for ReducedGuard {
+    fn drop(&mut self) {
+        IN_REDUCED.with(|c| c.set(self.0));
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Solver path for tests: (presolve off, random seed). A placement must not depend on it.
@@ -2440,6 +2575,7 @@ impl CostModel<'_> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
 
     use super::*;
     use crate::cost::Calib;
@@ -2981,6 +3117,19 @@ mod tests {
         ]
     }
 
+    fn hal_plan_1(machine_name: &str) -> Plan {
+        let mut plan = Plan {
+            tp: 1,
+            pp: 1,
+            ..Plan::default()
+        };
+        if machine_name.starts_with("corsair") {
+            plan.weight_format = NumFormat::Mxint8;
+            plan.compute_format = Some(NumFormat::Mxint8);
+        }
+        plan
+    }
+
     fn load_case(model_name: &str, machine_name: &str) -> (Inventory, Machine) {
         let root = repo_root();
         let spec = ModelSpec::from_hf_config_path(
@@ -2991,6 +3140,161 @@ mod tests {
             .expect("machine")
             .machine;
         (Inventory::from_spec(&spec), m)
+    }
+
+    /// The reduced aggregated solve takes the place of `solve_canonical` on machines with two
+    /// read paths and stages that split.
+    #[test]
+    fn reduced_two_path_stage_takes_the_reduced_path() {
+        let mut stages = 0;
+        let mut solved = 0;
+        for (model_name, machine_name) in [
+            ("llama-3.1-8b", "corsair-1card"),
+            ("llama-3.1-8b", "h100x8-nvlink"),
+            ("qwen3.5-4b", "corsair-1card"),
+            ("llama-3.1-70b", "h100x8-nvlink"),
+        ] {
+            let (model, m) = load_case(model_name, machine_name);
+            let cm = CostModel::new(&model, &m, Calib::default());
+            let mut plan = Plan {
+                tp: 1,
+                pp: 1,
+                ..Plan::default()
+            };
+            if machine_name.starts_with("corsair") {
+                plan.weight_format = NumFormat::Mxint8;
+                plan.compute_format = Some(NumFormat::Mxint8);
+            }
+            let state = State {
+                contexts: vec![4096.0; 8],
+                ..State::default()
+            };
+            let padded = cm.padded(&state).expect("padded");
+            let ctx = PlacementContext::new(&cm, &plan, &padded, Mode::Hal).expect("ctx");
+            let layer_types = cm.layer_types();
+            let sizes = plan
+                .stages(u32::try_from(layer_types.len()).expect("layer count fits u32"))
+                .expect("stages");
+            let mut start = 0usize;
+            for (s, &n) in sizes.iter().enumerate() {
+                let slice = &layer_types[start..start + n as usize];
+                start += n as usize;
+                let (has_emb, has_head) = (s == 0, s + 1 == sizes.len());
+                let t0 = TWO_PATH_SOLVED.load(Ordering::Relaxed);
+                ctx.solve_stage_milp(slice, has_emb, has_head)
+                    .expect("stage");
+                let reduced = TWO_PATH_SOLVED.load(Ordering::Relaxed) > t0;
+                stages += 1;
+                solved += usize::from(reduced);
+            }
+        }
+        assert!(stages > 0);
+        assert!(solved > 0, "no stage took the reduced path");
+    }
+
+    /// The two-path stage LP-corner shortcut agrees with the full lexicographic MILP on every
+    /// stage of the two-path cases, and on a stage whose relaxed optimum splits one integer
+    /// column between the corners (the wrong corner would cost 1.2 instead of 0.8).
+    #[test]
+    fn two_path_lp_corner_stage_matches_full_milp() {
+        let mut checked = 0;
+        let mut shortcut_stages = 0;
+        for (model_name, machine_name) in [
+            ("llama-3.1-8b", "corsair-1card"),
+            ("llama-3.1-8b", "h100x8-nvlink"),
+            ("qwen3.5-4b", "corsair-1card"),
+            ("llama-3.1-70b", "h100x8-nvlink"),
+        ] {
+            let (model, m) = load_case(model_name, machine_name);
+            let cm = CostModel::new(&model, &m, Calib::default());
+            let plan = hal_plan_1(machine_name);
+            let state = State {
+                contexts: vec![4096.0; 8],
+                ..State::default()
+            };
+            let padded = cm.padded(&state).expect("padded");
+            let ctx = PlacementContext::new(&cm, &plan, &padded, Mode::Hal).expect("ctx");
+            let layer_types = cm.layer_types();
+            let sizes = plan
+                .stages(u32::try_from(layer_types.len()).expect("layer count fits u32"))
+                .expect("stages");
+            let mut start = 0usize;
+            for (s, &n) in sizes.iter().enumerate() {
+                let slice = &layer_types[start..start + n as usize];
+                start += n as usize;
+                let (has_emb, has_head) = (s == 0, s + 1 == sizes.len());
+                let at = format!("{model_name}@{machine_name} stage {s}");
+                let t0 = TWO_PATH_SOLVED.load(Ordering::Relaxed);
+                let shortcut = ctx
+                    .solve_stage_milp(slice, has_emb, has_head)
+                    .expect("shortcut stage");
+                let used_shortcut = TWO_PATH_SOLVED.load(Ordering::Relaxed) > t0;
+                let prev = IN_REDUCED.with(|c| c.replace(true));
+                let full = ctx
+                    .solve_stage_milp(slice, has_emb, has_head)
+                    .expect("full stage");
+                IN_REDUCED.with(|c| c.set(prev));
+                let (shortcut, full) = match (shortcut, full) {
+                    (Some(shortcut), Some(full)) => (shortcut, full),
+                    (None, None) => continue,
+                    _ => panic!("{at}: feasibility differs"),
+                };
+                assert_eq!(shortcut.layers, full.layers, "{at}: layer fractions differ");
+                assert_eq!(shortcut.head, full.head, "{at}: head fractions differ");
+                assert_eq!(shortcut.emb, full.emb, "{at}: embedding differs");
+                assert_eq!(shortcut.draft, full.draft, "{at}: drafter differs");
+                assert_eq!(
+                    shortcut.obj_us.to_bits(),
+                    full.obj_us.to_bits(),
+                    "{at}: objective {} vs {}",
+                    shortcut.obj_us,
+                    full.obj_us
+                );
+                checked += 1;
+                shortcut_stages += usize::from(used_shortcut);
+            }
+        }
+        assert!(checked > 0);
+        assert!(shortcut_stages > 0, "no stage used the shortcut");
+
+        let mut milp = Milp::default();
+        let m_col = milp.add_column_with_integrality(0.0, 0.0..=1.0, true);
+        let z_col = milp.add_column(1.0, 0.0..);
+        milp.add_row(0.2.., [(z_col, 1.0), (m_col, -1.0)]);
+        milp.add_row(0.8.., [(z_col, 1.0), (m_col, 1.0)]);
+        let (model, m) = load_case("llama-3.1-8b", "corsair-1card");
+        let cm = CostModel::new(&model, &m, Calib::default());
+        let plan = hal_plan_1("corsair-1card");
+        let state = State {
+            contexts: vec![4096.0; 8],
+            ..State::default()
+        };
+        let padded = cm.padded(&state).expect("padded");
+        let ctx = PlacementContext::new(&cm, &plan, &padded, Mode::Hal).expect("ctx");
+        let Some(LpCornerStage::Solved(shortcut)) =
+            ctx.two_path_lp_corner_stage(&milp).expect("corner LP")
+        else {
+            panic!("no corner solution");
+        };
+        let (full, full_time) = solve_canonical(&milp, None)
+            .expect("full MILP")
+            .expect("feasible full MILP");
+        let shortcut_time: f64 = milp.time.iter().zip(&shortcut).map(|(c, v)| c * v).sum();
+        assert!(
+            (shortcut_time - full_time).abs() <= 1e-9,
+            "corner time {shortcut_time} vs full time {full_time}"
+        );
+        assert_eq!(
+            shortcut, full,
+            "fractional corner placement differs from full MILP"
+        );
+        assert_eq!(shortcut[m_col], 0.0);
+        assert_eq!(shortcut[z_col], 0.8);
+        assert_eq!(
+            STAGE_VERTEX_FALLBACKS.load(Ordering::Relaxed),
+            0,
+            "a two-path corner vertex fell back to the solver's values"
+        );
     }
 
     #[test]
