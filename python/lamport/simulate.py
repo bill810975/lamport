@@ -192,6 +192,7 @@ class Instance:
     # with blocks, an LRU block cache.
     prefix: Callable[[int], int] | None = None
     cache: BlockCache | None = None
+    expert_popularity: tuple[float, ...] | None = None
     queue: deque[Req] = field(default_factory=deque)
     incoming: list[Req] = field(default_factory=list)  # decode: KV on its way here
     running: list[Req] = field(default_factory=list)
@@ -236,14 +237,16 @@ def cached(step_time: StepTime, quantum: int = 128) -> StepTime:
     ``quantum`` 0 disables it."""
     if quantum <= 0:
         return step_time
-    memo: dict[tuple[str, int, int, int, int, float], float | None] = {}
+    memo: dict[tuple[str, int, int, int, int, float, tuple[float, ...] | None], float | None] = {}
 
     def f(plan_json: str, state_json: str) -> float | None:
         st = json.loads(state_json)
         ctx = st["contexts"]
+        pop = st.get("expert_popularity")
         key = (plan_json, len(ctx), round(sum(ctx) / quantum), st.get("prefill_tokens", 0),
                round(st.get("prefill_context", 0) / quantum),
-               st.get("prefill_images", 0.0))  # fmt: skip
+               st.get("prefill_images", 0.0),
+               None if pop is None else tuple(pop))  # fmt: skip
         if key not in memo:
             memo[key] = step_time(plan_json, state_json)
         return memo[key]
@@ -255,6 +258,8 @@ def _fits(step_time: StepTime, inst: Instance, reqs: Sequence[Req]) -> bool:
     """Whether ``reqs`` fit the instance's KV together at their final lengths (prompt plus
     output): the cost model gives a finite decode step for that batch."""
     state = {"contexts": [float(r.prompt + r.output) for r in reqs]}
+    if inst.expert_popularity is not None:
+        state["expert_popularity"] = list(inst.expert_popularity)
     t = step_time(inst.plan_json, json.dumps(state))
     return t is not None and math.isfinite(t)
 
@@ -263,6 +268,8 @@ def _prompt_fits(step_time: StepTime, inst: Instance, r: Req) -> bool:
     """Whether a prefill instance can hold ``r``'s whole prompt in KV (its last prefill token
     at the prompt's full context)."""
     state = {"contexts": [1.0], "prefill_tokens": 1, "prefill_context": r.prompt - 1}
+    if inst.expert_popularity is not None:
+        state["expert_popularity"] = list(inst.expert_popularity)
     t = step_time(inst.plan_json, json.dumps(state))
     return t is not None and math.isfinite(t)
 
@@ -308,6 +315,8 @@ def _batch(inst: Instance, now: float,
         pieces.append((r, n))
         room -= n
     state: dict[str, Any] = {"contexts": contexts or [1.0]}
+    if inst.expert_popularity is not None:
+        state["expert_popularity"] = list(inst.expert_popularity)
     if pieces:
         total_prefill = sum(n for _, n in pieces)
         state["prefill_tokens"] = total_prefill
