@@ -62,6 +62,12 @@ SGLANG_EXTERNAL = frozenset({"a100x8-nvlink"})
 # model).
 TRTLLM_MACHINES = ("b200x8-nvlink", "h200x8-nvlink")
 TRTLLM_SHIPPED = frozenset({"b200x8-nvlink", "h200x8-nvlink"})
+# Held-out fits for shipped SGLang calibrations leave out one model per machine, the Qwen3.5-397B
+# points the corpus adds, so the fit and its held-out errors rest on the other models.
+SGLANG_SHIPPED_EXCLUDE = {
+    "b200x8-nvlink": frozenset({"qwen3.5-397b-a17b"}),
+    "mi300x8-xgmi": frozenset({"qwen3.5-397b-a17b"}),
+}
 ENGINE = "vllm"
 
 
@@ -397,7 +403,7 @@ def main() -> int:
     sglang_rows = [
         evaluate(
             m,
-            sglang_pts,
+            [p for p in sglang_pts if p.model not in SGLANG_SHIPPED_EXCLUDE.get(m, frozenset())],
             ext if m in SGLANG_EXTERNAL else [],
             "sglang",
             ship=m in SGLANG_SHIPPED,
