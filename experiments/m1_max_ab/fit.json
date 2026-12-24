@@ -1,0 +1,313 @@
+{
+  "schema": "calib-public-v1",
+  "machine": "m1-max-24",
+  "engine": "vllm",
+  "points": 12,
+  "dropped_infeasible": 0,
+  "sources": 12,
+  "estimates": {
+    "bw": {
+      "value": 0.15467412610221506,
+      "lo": 0.11487947375331285,
+      "hi": 0.20825378550094564,
+      "start": 1.0,
+      "identified": true
+    }
+  },
+  "errors": {
+    "in_sample": {
+      "median_abs": 0.26031268961403686,
+      "p90_abs": 0.6752277027519712,
+      "max_abs": 0.71261039511035,
+      "bias": -0.1571003648692808
+    },
+    "uncalibrated": {
+      "median_abs": 0.7047806845056971,
+      "p90_abs": 0.8105463986798669,
+      "max_abs": 0.8589336770605545,
+      "bias": -0.7047806845056971
+    },
+    "points": [
+      {
+        "id": "metal-21300",
+        "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L1",
+        "model": "qwen3-0.6b-base",
+        "metric": "tpot",
+        "published": 0.028911005895987732,
+        "predicted": 0.021950436005358016,
+        "uncalibrated": 0.0072195305685714296,
+        "error": -0.24075848193146765,
+        "error_uncalibrated": -0.750284352106429
+      },
+      {
+        "id": "metal-21301",
+        "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L2",
+        "model": "qwen3-0.6b-base",
+        "metric": "tpot",
+        "published": 0.03326783788910061,
+        "predicted": 0.03281764805896757,
+        "uncalibrated": 0.014520713323393695,
+        "error": -0.013532283992538252,
+        "error_uncalibrated": -0.5635209786761931
+      },
+      {
+        "id": "metal-21302",
+        "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L3",
+        "model": "qwen3-0.6b-base",
+        "metric": "tpot",
+        "published": 0.02930632759194962,
+        "predicted": 0.021104456617632765,
+        "uncalibrated": 0.005545483895412475,
+        "error": -0.2798668972966061,
+        "error_uncalibrated": -0.8107752027949142
+      },
+      {
+        "id": "metal-21303",
+        "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L4",
+        "model": "qwen3-0.6b-base",
+        "metric": "tpot",
+        "published": 0.03488905317982302,
+        "predicted": 0.031300684887771664,
+        "uncalibrated": 0.014705790592716293,
+        "error": -0.10285083615070922,
+        "error_uncalibrated": -0.5784984328201569
+      },
+      {
+        "id": "metal-21304",
+        "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L5",
+        "model": "qwen3-0.6b-base",
+        "metric": "tpot",
+        "published": 0.012456503101865635,
+        "predicted": 0.020728522424087674,
+        "uncalibrated": 0.0037514012799999986,
+        "error": 0.6640723527763681,
+        "error_uncalibrated": -0.6988399353075148
+      },
+      {
+        "id": "metal-21305",
+        "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L6",
+        "model": "qwen3-0.6b-base",
+        "metric": "tpot",
+        "published": 0.04304707019758272,
+        "predicted": 0.04207486947150709,
+        "uncalibrated": 0.023239188484064387,
+        "error": -0.022584596852080807,
+        "error_uncalibrated": -0.4601447118840304
+      },
+      {
+        "id": "metal-21306",
+        "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L7",
+        "model": "qwen3-0.6b-base",
+        "metric": "tpot",
+        "published": 0.03107956438742294,
+        "predicted": 0.02049736335571206,
+        "uncalibrated": 0.004384279866693494,
+        "error": -0.34048743089826605,
+        "error_uncalibrated": -0.8589336770605545
+      },
+      {
+        "id": "metal-21307",
+        "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L8",
+        "model": "qwen3-0.6b-base",
+        "metric": "tpot",
+        "published": 0.011739785089454752,
+        "predicted": 0.020105677980561697,
+        "uncalibrated": 0.0036550633599999986,
+        "error": 0.71261039511035,
+        "error_uncalibrated": -0.6886601132687553
+      },
+      {
+        "id": "metal-21308",
+        "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L9",
+        "model": "qwen3-0.6b-base",
+        "metric": "tpot",
+        "published": 0.03272305248744442,
+        "predicted": 0.02563318586060037,
+        "uncalibrated": 0.008041955176364855,
+        "error": -0.21666275264400758,
+        "error_uncalibrated": -0.754241900890802
+      },
+      {
+        "id": "metal-21309",
+        "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L10",
+        "model": "qwen3-0.6b-base",
+        "metric": "tpot",
+        "published": 0.03182262614541125,
+        "predicted": 0.022892778388580164,
+        "uncalibrated": 0.006094441457035547,
+        "error": -0.2806131623464002,
+        "error_uncalibrated": -0.8084871616444405
+      },
+      {
+        "id": "metal-21310",
+        "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L11",
+        "model": "qwen3-0.6b-base",
+        "metric": "tpot",
+        "published": 0.033671458630880946,
+        "predicted": 0.026554999432296486,
+        "uncalibrated": 0.009740431277840375,
+        "error": -0.2113498935878524,
+        "error_uncalibrated": -0.7107214337038794
+      },
+      {
+        "id": "metal-21311",
+        "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L12",
+        "model": "qwen3-0.6b-base",
+        "metric": "tpot",
+        "published": 0.012169800126175431,
+        "predicted": 0.02040227057271692,
+        "uncalibrated": 0.0037009385600000003,
+        "error": 0.6764671860825937,
+        "error_uncalibrated": -0.6958915905249888
+      }
+    ],
+    "held_out": {
+      "median_abs": 0.28401555752007074,
+      "p90_abs": 0.7940588687936586,
+      "max_abs": 0.8398383824581461,
+      "bias": -0.16705282603233307,
+      "uncalibrated": {
+        "median_abs": 0.7047806845056971,
+        "p90_abs": 0.8105463986798669,
+        "max_abs": 0.8589336770605545,
+        "bias": -0.7047806845056971
+      },
+      "points": [
+        {
+          "id": "metal-21300",
+          "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L1",
+          "model": "qwen3-0.6b-base",
+          "metric": "tpot",
+          "published": 0.028911005895987732,
+          "predicted": 0.021265618044297302,
+          "uncalibrated": 0.0072195305685714296,
+          "error": -0.2644455844668987,
+          "error_uncalibrated": -0.750284352106429
+        },
+        {
+          "id": "metal-21309",
+          "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L10",
+          "model": "qwen3-0.6b-base",
+          "metric": "tpot",
+          "published": 0.03182262614541125,
+          "predicted": 0.02216173730282263,
+          "uncalibrated": 0.006094441457035547,
+          "error": -0.3035855305732428,
+          "error_uncalibrated": -0.8084871616444405
+        },
+        {
+          "id": "metal-21310",
+          "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L11",
+          "model": "qwen3-0.6b-base",
+          "metric": "tpot",
+          "published": 0.033671458630880946,
+          "predicted": 0.026085812994228463,
+          "uncalibrated": 0.009740431277840375,
+          "error": -0.2252841410824863,
+          "error_uncalibrated": -0.7107214337038794
+        },
+        {
+          "id": "metal-21311",
+          "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L12",
+          "model": "qwen3-0.6b-base",
+          "metric": "tpot",
+          "published": 0.012169800126175431,
+          "predicted": 0.02185166536266787,
+          "uncalibrated": 0.0037009385600000003,
+          "error": 0.7955648520198937,
+          "error_uncalibrated": -0.6958915905249888
+        },
+        {
+          "id": "metal-21301",
+          "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L2",
+          "model": "qwen3-0.6b-base",
+          "metric": "tpot",
+          "published": 0.03326783788910061,
+          "predicted": 0.0327399808674951,
+          "uncalibrated": 0.014520713323393695,
+          "error": -0.015866886912372702,
+          "error_uncalibrated": -0.5635209786761931
+        },
+        {
+          "id": "metal-21302",
+          "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L3",
+          "model": "qwen3-0.6b-base",
+          "metric": "tpot",
+          "published": 0.02930632759194962,
+          "predicted": 0.02029855954920088,
+          "uncalibrated": 0.005545483895412475,
+          "error": -0.30736597802937116,
+          "error_uncalibrated": -0.8107752027949142
+        },
+        {
+          "id": "metal-21303",
+          "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L4",
+          "model": "qwen3-0.6b-base",
+          "metric": "tpot",
+          "published": 0.03488905317982302,
+          "predicted": 0.031092373696057052,
+          "uncalibrated": 0.014705790592716293,
+          "error": -0.10882151098217985,
+          "error_uncalibrated": -0.5784984328201569
+        },
+        {
+          "id": "metal-21304",
+          "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L5",
+          "model": "qwen3-0.6b-base",
+          "metric": "tpot",
+          "published": 0.012456503101865635,
+          "predicted": 0.022178866301497173,
+          "uncalibrated": 0.0037514012799999986,
+          "error": 0.7805050197575434,
+          "error_uncalibrated": -0.6988399353075148
+        },
+        {
+          "id": "metal-21305",
+          "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L6",
+          "model": "qwen3-0.6b-base",
+          "metric": "tpot",
+          "published": 0.04304707019758272,
+          "predicted": 0.041988131051457406,
+          "uncalibrated": 0.023239188484064387,
+          "error": -0.024599563716296236,
+          "error_uncalibrated": -0.4601447118840304
+        },
+        {
+          "id": "metal-21306",
+          "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L7",
+          "model": "qwen3-0.6b-base",
+          "metric": "tpot",
+          "published": 0.03107956438742294,
+          "predicted": 0.019313092071488184,
+          "uncalibrated": 0.004384279866693494,
+          "error": -0.37859193163905247,
+          "error_uncalibrated": -0.8589336770605545
+        },
+        {
+          "id": "metal-21307",
+          "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L8",
+          "model": "qwen3-0.6b-base",
+          "metric": "tpot",
+          "published": 0.011739785089454752,
+          "predicted": 0.021599307209388692,
+          "uncalibrated": 0.0036550633599999986,
+          "error": 0.8398383824581461,
+          "error_uncalibrated": -0.6886601132687553
+        },
+        {
+          "id": "metal-21308",
+          "source": "https://github.com/A2ed/lamport/blob/d4e7456c1da5f599cdc8cc9b60ef6806517327f3/experiments/m1_max_ab/training.jsonl#L9",
+          "model": "qwen3-0.6b-base",
+          "metric": "tpot",
+          "published": 0.03272305248744442,
+          "predicted": 0.025084010582681487,
+          "uncalibrated": 0.008041955176364855,
+          "error": -0.23344527249387792,
+          "error_uncalibrated": -0.754241900890802
+        }
+      ]
+    }
+  },
+  "output": "calibrations/public/m1-max-24.vllm.calib.yaml",
+  "data_sha256": "d723ab35b788b773894c663ace85af52850d480c86a582258c560537c886125e"
+}
