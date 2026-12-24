@@ -51,6 +51,9 @@ const CANON_ABS_SLACK_US: f64 = 1e-6;
 /// Exact recomputation of the canonical vertex: a column within this of a bound (relative to
 /// the bound, at least absolute) is at that bound; fractions this small are dropped anyway.
 const SNAP: f64 = 1e-6;
+/// Relative tolerance for recognizing a relaxed integer column as its rounded integer.
+const INT_REL_TOL: f64 = 1e-9;
+const ACCEPT_EPS: f64 = 2e-12;
 /// A row whose activity is within this (relative to the row's magnitude) of a bound is tight.
 const TIGHT: f64 = 1e-6;
 /// An eliminated equation whose largest coefficient fell below this share of its original
@@ -218,16 +221,16 @@ impl LpRecord {
     /// primal `x` (including every feasible unaggregated LP or MILP solution) from HiGHS's
     /// row dual vector `dual_rows`, using directed IEEE-754 rounding.
     fn certify_dual_lower_bound(&self, dual_rows: &[f64]) -> f64 {
-        let m = self.row_lo.len();
+        let s = self.row_lo.len();
         let n = self.col_cost.len();
-        if dual_rows.len() != m {
+        if dual_rows.len() != s {
             return 0.0;
         }
 
         // Step 1: sanitize dual signs against row bound directions so every term y_i * (Ax)_i
         // has a finite lower bound.
-        let mut y = Vec::with_capacity(m);
-        for i in 0..m {
+        let mut y = Vec::with_capacity(s);
+        for i in 0..s {
             let mut yi = dual_rows[i];
             if !yi.is_finite()
                 || (yi > 0.0 && self.row_lo[i] == f64::NEG_INFINITY)
@@ -273,7 +276,7 @@ impl LpRecord {
 
         // Step 3: accumulate downward-rounded row RHS contribution sum_i y_i * rhs_i.
         let mut lb = 0.0_f64;
-        for i in 0..m {
+        for i in 0..s {
             let yi = y[i];
             if yi > 0.0 {
                 lb = add_down(lb, mul_down(yi, self.row_lo[i]));
@@ -1263,7 +1266,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
                         x_cols_live.push(class_live);
                     }
 
-                    // Compute roofline: Z - (t_comp * US) * m >= 0.
+                    // Compute roofline: Z - (t_comp * US) * s >= 0.
                     pb.add_row(0.0.., [(z_col, 1.0), (m_col, -(lt.t_comp * US))]);
 
                     // Path read + latency rows.
@@ -1448,8 +1451,22 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
         // The aggregated problem is small, so the exact lexicographic solve (decision 0017)
         // runs on it directly.
         let (milp, all_mask_cols, xh_base, xe_base, xd_base, _) = build_pb();
-        let Some((xs, obj_us)) = solve_canonical(&milp, None)? else {
-            return Ok(AggregatedSolve::Solved(None));
+        #[cfg(test)]
+        let disabled_two_path = SHORTCUTS_DISABLED.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let disabled_two_path = false;
+        let fast = if IN_REDUCED.with(std::cell::Cell::get) || disabled_two_path {
+            None
+        } else {
+            self.two_path_lp_corner_stage(&milp)?
+        };
+        let (xs, obj_us) = if let Some(found) = fast {
+            found
+        } else {
+            let Some((xs, fun)) = solve_canonical(&milp, None)? else {
+                return Ok(AggregatedSolve::Solved(None));
+            };
+            (xs, fun)
         };
 
         // Reconstruct per-type layer lists in canonical order (decision 0017): groups that use
@@ -1688,20 +1705,20 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
         let n_types = self.type_terms.len();
         let mut prev: Vec<Option<usize>> = vec![None; n_types];
         for (l, &tid) in slice.iter().enumerate() {
-            if let Some(m) = prev[tid] {
+            if let Some(s) = prev[tid] {
                 if engine {
                     row.clear();
                     for t in 1..nt {
                         let w = t as f64;
                         row.push((xi(l, 0, t), w * nt as f64));
                         row.push((xi(l, 1, t), w));
-                        row.push((xi(m, 0, t), -w * nt as f64));
-                        row.push((xi(m, 1, t), -w));
+                        row.push((xi(s, 0, t), -w * nt as f64));
+                        row.push((xi(s, 1, t), -w));
                     }
                     pb.add_row(0.0.., &row);
                 } else if let Some(p0) = self.first_slow_path {
                     // The later layer uses the slow path first, as the canonical weights prefer.
-                    pb.add_row(0.0.., [(u[l * np + p0], 1.0), (u[m * np + p0], -1.0)]);
+                    pb.add_row(0.0.., [(u[l * np + p0], 1.0), (u[s * np + p0], -1.0)]);
                 }
             }
             prev[tid] = Some(l);
@@ -1810,6 +1827,69 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
             draft,
             obj_us,
         }))
+    }
+
+    /// Exact lexicographic optimum (decision 0017) of the aggregated stage MILP on a machine
+    /// with two read paths. The builder makes the mask counts the only integer columns, each
+    /// an integer in `[0, cnt]`, and the rest continuous. Let `R` be the relaxation (all
+    /// columns continuous, time objective). An optimum of `R` that is integral is a point of
+    /// the MILP and, being a lower bound, the MILP optimum. Otherwise, for each integer
+    /// column `j` the shortcut pins `j` to the floor and to the ceiling of its relaxed value
+    /// and solves that LP; a pinned LP is a point of the MILP when every integer column is
+    /// within `1e-9` of an integer. A pinned point whose time equals `R`'s optimum (same
+    /// f64) is an exact MILP optimum; the first such point is passed to [`solve_canonical`]
+    /// as the start, so its canonical selection and tail choose the same canonical placement
+    /// among equal optima as the full solve. When nothing is accepted the shortcut returns
+    /// `None` and the caller runs the full solve. An infeasible relaxation is infeasible for
+    /// the MILP.
+    fn two_path_lp_corner_stage(&self, s: &Milp) -> Result<Option<(Vec<f64>, f64)>, CostError> {
+        if self.cm.mv.num_paths() != 2 || !s.int.iter().any(|&i| i) {
+            return Ok(None);
+        }
+        let _guard = ReducedGuard::new();
+        let cols = s.time.len();
+        let mut relaxed = s.clone();
+        relaxed.relax();
+        let Some(lp) = solve_exact(relaxed.problem(false), false, None)? else {
+            #[cfg(test)]
+            TWO_PATH_SOLVED.with(|c| c.set(c.get() + 1));
+            return Ok(Some((Vec::new(), f64::INFINITY)));
+        };
+        let ints: Vec<usize> = (0..cols).filter(|&j| s.int[j]).collect();
+        let time_of = |x: &[f64]| -> f64 { s.time.iter().zip(x).map(|(c, v)| c * v).sum() };
+        let integral = |x: &[f64]| ints.iter().all(|&j| (x[j] - x[j].round()).abs() <= 1e-9);
+        let mut start: Option<Vec<f64>> = None;
+        if integral(&lp.x) {
+            start = Some(lp.x.clone());
+        } else {
+            for &j in &ints {
+                let v = lp.x[j].clamp(s.lo[j], s.hi[j]);
+                for bound in [v.floor(), v.ceil()] {
+                    let mut cand = s.clone();
+                    cand.fix_column(j, bound);
+                    let Some(solved) = solve_exact(cand.problem(false), false, None)? else {
+                        continue;
+                    };
+                    if integral(&solved.x) {
+                        start = Some(solved.x);
+                        break;
+                    }
+                }
+                if start.is_some() {
+                    break;
+                }
+            }
+        }
+        let Some(start) = start else {
+            return Ok(None);
+        };
+        let _ = time_of;
+        #[cfg(test)]
+        TWO_PATH_SOLVED.with(|c| c.set(c.get() + 1));
+        let prev = IN_REDUCED.with(|c| c.replace(true));
+        let res = solve_canonical(s, Some(&start));
+        IN_REDUCED.with(|c| c.set(prev));
+        res
     }
 
     fn solve_stage_milp(
@@ -2118,19 +2198,19 @@ fn nearer_bound(v: f64, lo: f64, hi: f64) -> f64 {
     }
 }
 
-/// The vertex of `m` that the solver's `v` approximates, recomputed from `m`'s exact
+/// The vertex of `s` that the solver's `v` approximates, recomputed from `s`'s exact
 /// coefficients so that it doesn't depend on the solver path (decision 0017). Columns within
 /// `SNAP` of a bound are set to it; the rest are solved from the rows tight at `v`, in row order,
 /// by Gaussian elimination with a fixed pivot rule, skipping rows dependent on earlier ones.
 /// `None` if those rows don't determine the free columns or the result breaks a row or bound.
 #[allow(clippy::float_cmp)] // equal bounds are copied, not computed
-fn exact_vertex(m: &Milp, v: &[f64]) -> Option<Vec<f64>> {
+fn exact_vertex(s: &Milp, v: &[f64]) -> Option<Vec<f64>> {
     let n = v.len();
     let mut x = v.to_vec();
     let mut unknown = vec![usize::MAX; n];
     let mut cols = Vec::new();
     for j in 0..n {
-        let (lo, hi) = (m.lo[j], m.hi[j]);
+        let (lo, hi) = (s.lo[j], s.hi[j]);
         if lo == hi || (x[j] - lo).abs() <= SNAP * lo.abs().max(1.0) {
             x[j] = lo;
         } else if hi.is_finite() && (x[j] - hi).abs() <= SNAP * hi.abs().max(1.0) {
@@ -2143,7 +2223,7 @@ fn exact_vertex(m: &Milp, v: &[f64]) -> Option<Vec<f64>> {
     let k = cols.len();
     // Pivot rows: (coefficients over the unknowns, right-hand side, pivot column).
     let mut piv: Vec<(Vec<f64>, f64, usize)> = Vec::with_capacity(k);
-    for r in &m.rows {
+    for r in &s.rows {
         if piv.len() == k {
             break;
         }
@@ -2159,7 +2239,7 @@ fn exact_vertex(m: &Milp, v: &[f64]) -> Option<Vec<f64>> {
                 a[unknown[j]] += c;
             }
         }
-        let amax = a.iter().fold(0.0_f64, |m, y| m.max(y.abs()));
+        let amax = a.iter().fold(0.0_f64, |s, y| s.max(y.abs()));
         if amax == 0.0 {
             continue;
         }
@@ -2198,13 +2278,13 @@ fn exact_vertex(m: &Milp, v: &[f64]) -> Option<Vec<f64>> {
     }
     let finite = |b: f64| if b.is_finite() { b.abs() } else { 0.0 };
     for (i, &j) in cols.iter().enumerate() {
-        let tol = 10.0 * SNAP * finite(m.lo[j]).max(finite(m.hi[j])).max(1.0);
-        if y[i] < m.lo[j] - tol || y[i] > m.hi[j] + tol {
+        let tol = 10.0 * SNAP * finite(s.lo[j]).max(finite(s.hi[j])).max(1.0);
+        if y[i] < s.lo[j] - tol || y[i] > s.hi[j] + tol {
             return None;
         }
-        x[j] = y[i].clamp(m.lo[j], m.hi[j]);
+        x[j] = y[i].clamp(s.lo[j], s.hi[j]);
     }
-    for r in &m.rows {
+    for r in &s.rows {
         let (act, mag) = r.activity(&x);
         let tol = 10.0 * TIGHT * (1.0 + mag);
         if act < r.lo - tol || act > r.hi + tol {
@@ -2270,19 +2350,19 @@ fn solve_exact(
 /// The MILP's optimum. Its LP relaxation is solved first: when that is already integral, it is
 /// the MILP's optimum and the branch and bound is skipped.
 pub(crate) fn solve_mip(
-    m: &Milp,
+    s: &Milp,
     canonical: bool,
     start: Option<&[f64]>,
 ) -> Result<Option<Solved>, CostError> {
-    if !m.int.iter().any(|&i| i) {
-        return solve_exact(m.problem(canonical), false, None);
+    if !s.int.iter().any(|&i| i) {
+        return solve_exact(s.problem(canonical), false, None);
     }
-    let mut relaxed = m.clone();
+    let mut relaxed = s.clone();
     relaxed.int.fill(false);
     let Some(lp) = solve_exact(relaxed.problem(canonical), false, None)? else {
         return Ok(None);
     };
-    let integral = m
+    let integral = s
         .int
         .iter()
         .zip(&lp.x)
@@ -2290,7 +2370,254 @@ pub(crate) fn solve_mip(
     if integral {
         return Ok(Some(lp));
     }
-    solve_exact(m.problem(canonical), true, start)
+    #[cfg(test)]
+    if SHORTCUTS_DISABLED.with(std::cell::Cell::get) {
+        return solve_exact(s.problem(canonical), true, start);
+    }
+    if let Some(sol) = solve_mip_at_lp_corners(s, canonical, &lp)? {
+        return Ok(Some(sol));
+    }
+    solve_exact(s.problem(canonical), true, start)
+}
+
+/// Exact integer optimum of an aggregated stage MILP at the LP relaxation's count corners.
+///
+/// The aggregate makes one integer column per valid path-usage mask and one all-ones equality
+/// per layer type fixing those counts to the type's layer count. At the relaxation optimum,
+/// each fractional count goes to its floor or ceiling so the rounded-up count equals the
+/// group's fractional-part sum, integral counts stay fixed, and the per-group candidates
+/// (`C(f, k)` each) are combined under the `MAX_CORNERS` budget. Each candidate fixes all
+/// integer columns and solves the remaining LP.
+///
+/// Certificate: the LP relaxation bounds every integer-feasible placement from below. A
+/// corner is accepted only when its LP value equals the relaxation objective exactly (same
+/// f64), so no integer count vector can improve it. When the equality groups do not cover
+/// every integer column, a non-unit integer row exists, the corner count exceeds
+/// `MAX_CORNERS`, or no corner attains the relaxation bound, the certificate fails and
+/// `Ok(None)` makes the caller run the exact HiGHS MILP.
+#[allow(clippy::too_many_lines, clippy::float_cmp)]
+fn solve_mip_at_lp_corners(
+    s: &Milp,
+    canonical: bool,
+    lp: &Solved,
+) -> Result<Option<Solved>, CostError> {
+    let Some((groups, pins)) = lp_corner_groups(s, lp) else {
+        return Ok(None);
+    };
+    let mut combos: Vec<Vec<(usize, f64)>> = vec![pins];
+    if !groups.is_empty() {
+        let Some(per_group) = lp_corner_group_combos(&groups, s, lp) else {
+            return Ok(None);
+        };
+        for g in &per_group {
+            if combos.len().saturating_mul(g.len()) > MAX_CORNERS {
+                return Ok(None);
+            }
+            let mut next = Vec::new();
+            for base in &combos {
+                for add in g {
+                    let mut a = base.clone();
+                    a.extend(add.iter().copied());
+                    next.push(a);
+                }
+            }
+            combos = next;
+        }
+    }
+    let mut best: Option<Solved> = None;
+    for combo in &combos {
+        let mut cand = s.clone();
+        for &(j, v) in combo {
+            cand.fix_column(j, v.clamp(s.lo[j], s.hi[j]));
+        }
+        if let Some(sol) = solve_exact(cand.problem(canonical), false, None)? {
+            if !canonical && (sol.fun - lp.fun).abs() <= ACCEPT_EPS * lp.fun.abs().max(1.0) {
+                #[cfg(test)]
+                LP_CORNER_SOLVED.with(|c| c.set(c.get() + 1));
+                return Ok(Some(sol));
+            }
+            if best.as_ref().is_none_or(|b| sol.fun < b.fun) {
+                best = Some(sol);
+            }
+        }
+    }
+    let best = best.filter(|b| (b.fun - lp.fun).abs() <= ACCEPT_EPS * lp.fun.abs().max(1.0));
+    #[cfg(test)]
+    if best.is_some() {
+        LP_CORNER_SOLVED.with(|c| c.set(c.get() + 1));
+    }
+    Ok(best)
+}
+
+/// The all-ones count equalities of an aggregated stage MILP, each with its right-hand side,
+/// or `None` when the integer columns are not partitioned by them or a non-unit integer row
+/// appears.
+#[allow(clippy::float_cmp)]
+type CornerGroup = (Vec<usize>, f64);
+type CornerGroups = (Vec<CornerGroup>, Vec<(usize, f64)>);
+
+#[allow(clippy::float_cmp)]
+fn lp_corner_groups(s: &Milp, lp: &Solved) -> Option<CornerGroups> {
+    let int_cols: Vec<usize> = (0..s.int.len()).filter(|&j| s.int[j]).collect();
+    let mut groups: Vec<(Vec<usize>, f64)> = Vec::new();
+    let mut pins: Vec<(usize, f64)> = Vec::new();
+    for r in &s.rows {
+        if r.lo != r.hi || !r.lo.is_finite() || r.coefs.is_empty() {
+            continue;
+        }
+        let any_int = r.coefs.iter().any(|&(j, _)| s.int[j]);
+        if !any_int {
+            continue;
+        }
+        let all_int = r.coefs.iter().all(|&(j, _)| s.int[j]);
+        let all_one = r.coefs.iter().all(|&(_, c)| c == 1.0);
+        if !all_int {
+            continue;
+        }
+        if all_one && (r.lo - r.lo.round()).abs() <= INT_REL_TOL * r.lo.abs().max(1.0) {
+            groups.push((r.coefs.iter().map(|&(j, _)| j).collect(), r.lo.round()));
+        } else if r.hi.is_finite()
+            && (r.hi - r.hi.round()).abs() <= INT_REL_TOL * r.hi.abs().max(1.0)
+        {
+            if !r.coefs.iter().all(|&(_, c)| c == 1.0) {
+                return None;
+            }
+            let assign: Vec<f64> = r
+                .coefs
+                .iter()
+                .map(|&(j, _)| lp.x[j].round().clamp(s.lo[j], s.hi[j]))
+                .collect();
+            let sum: f64 = assign.iter().sum();
+            if (sum - r.hi.round()).abs() > INT_REL_TOL * r.hi.abs().max(1.0) {
+                return None;
+            }
+            for (&(j, _), v) in r.coefs.iter().zip(assign) {
+                pins.push((j, v));
+            }
+        } else {
+            return None;
+        }
+    }
+    let mut covered: Vec<usize> = groups
+        .iter()
+        .flat_map(|(g, _)| g.clone())
+        .chain(pins.iter().map(|&(j, _)| j))
+        .collect();
+    covered.sort_unstable();
+    let count = covered.len();
+    covered.dedup();
+    let mut sorted_int = int_cols;
+    sorted_int.sort_unstable();
+    if (groups.is_empty() && pins.is_empty()) || count != covered.len() || covered != sorted_int {
+        return None;
+    }
+    Some((groups, pins))
+}
+
+/// Floor/ceiling corners of each equality group, nearest to the relaxation first, with the
+/// product of the per-group corner counts capped at `MAX_CORNERS`.
+type CornerAssign = Vec<(usize, f64)>;
+
+const MAX_CORNERS: usize = 8;
+
+fn lp_corner_group_combos(
+    groups: &[(Vec<usize>, f64)],
+    s: &Milp,
+    lp: &Solved,
+) -> Option<Vec<Vec<CornerAssign>>> {
+    let mut per_group = Vec::with_capacity(groups.len());
+    let mut total_combos = 1usize;
+    for (g, rhs) in groups {
+        let mut fixed: Vec<(usize, f64)> = Vec::new();
+        let mut frac: Vec<(usize, f64)> = Vec::new();
+        for &j in g {
+            let v = lp.x[j];
+            let r = v.round();
+            if (v - r).abs() <= INT_REL_TOL * v.abs().max(1.0) {
+                fixed.push((j, r.clamp(s.lo[j], s.hi[j])));
+            } else {
+                frac.push((j, v));
+            }
+        }
+        let floor_sum: f64 = fixed.iter().map(|&(_, v)| v).sum::<f64>()
+            + frac.iter().map(|&(_, v)| v.floor()).sum::<f64>();
+        let need = rhs - floor_sum;
+        let k = frac.len();
+        let loose = 1e-6_f64;
+        if need < -loose || need > f64::from(u32::try_from(k).ok()?) + loose {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let need_up = need.round() as usize;
+        if need_up > k {
+            return None;
+        }
+        let mut order: Vec<usize> = (0..k).collect();
+        order.sort_by(|&a, &b| {
+            let fa = frac[a].1 - frac[a].1.floor();
+            let fb = frac[b].1 - frac[b].1.floor();
+            fb.total_cmp(&fa)
+        });
+        let budget = MAX_CORNERS / total_combos;
+        if budget == 0 {
+            return None;
+        }
+        let mut combos: Vec<Vec<(usize, f64)>> = Vec::new();
+        if !lp_corner_subsets(
+            &order,
+            &frac,
+            &fixed,
+            need_up,
+            0,
+            &mut Vec::new(),
+            &mut combos,
+            budget,
+        ) || combos.is_empty()
+        {
+            return None;
+        }
+        total_combos *= combos.len();
+        per_group.push(combos);
+    }
+    Some(per_group)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lp_corner_subsets(
+    order: &[usize],
+    frac: &[(usize, f64)],
+    fixed: &[(usize, f64)],
+    need: usize,
+    start: usize,
+    cur: &mut Vec<usize>,
+    out: &mut Vec<CornerAssign>,
+    limit: usize,
+) -> bool {
+    if need == 0 {
+        let mut assign = fixed.to_vec();
+        for (i, &(j, v)) in frac.iter().enumerate() {
+            let val = if cur.contains(&i) {
+                v.ceil()
+            } else {
+                v.floor()
+            };
+            assign.push((j, val));
+        }
+        out.push(assign);
+        return out.len() <= limit;
+    }
+    if order.len() - start < need {
+        return true;
+    }
+    for p in start..order.len() {
+        cur.push(order[p]);
+        let done = lp_corner_subsets(order, frac, fixed, need - 1, p + 1, cur, out, limit);
+        cur.pop();
+        if !done {
+            return false;
+        }
+    }
+    true
 }
 
 /// Lexicographic placement of one stage (decision 0017): the time optimum, then the canonical
@@ -2304,23 +2631,23 @@ pub(crate) fn solve_mip(
 ///    ([`Milp::optimal_face`]), the canonical LP picks its vertex, and [`exact_vertex`]
 ///    recomputes that vertex from the problem's coefficients.
 pub(crate) fn solve_canonical(
-    m: &Milp,
+    s: &Milp,
     start: Option<&[f64]>,
 ) -> Result<Option<(Vec<f64>, f64)>, CostError> {
     let fail = |what: &str| CostError::Plan(format!("canonical placement: {what}"));
-    let Some(first) = solve_mip(m, false, start)? else {
+    let Some(first) = solve_mip(s, false, start)? else {
         return Ok(None);
     };
-    let mut fixed = m.clone();
-    if m.int.iter().any(|&i| i) {
-        let mut held = m.clone();
+    let mut fixed = s.clone();
+    if s.int.iter().any(|&i| i) {
+        let mut held = s.clone();
         // Held at the larger of the solver's optimum and its value with the integer columns
         // rounded: a solution within the solver's tolerance of integral can report slightly
         // less than any integral one reaches.
-        let rounded: f64 = (0..m.time.len())
+        let rounded: f64 = (0..s.time.len())
             .map(|j| {
-                m.time[j]
-                    * if m.int[j] {
+                s.time[j]
+                    * if s.int[j] {
                         first.x[j].round()
                     } else {
                         first.x[j]
@@ -2328,9 +2655,9 @@ pub(crate) fn solve_canonical(
             })
             .sum();
         let bound = first.fun.max(rounded) * (1.0 + CANON_REL_SLACK) + CANON_ABS_SLACK_US;
-        let time_cols: Vec<_> = (0..m.time.len())
-            .filter(|&j| m.time[j] != 0.0)
-            .map(|j| (j, m.time[j]))
+        let time_cols: Vec<_> = (0..s.time.len())
+            .filter(|&j| s.time[j] != 0.0)
+            .map(|j| (j, s.time[j]))
             .collect();
         held.add_row(..=bound, time_cols);
         let canon_sol = solve_mip(&held, true, Some(&first.x))?
@@ -2348,14 +2675,42 @@ pub(crate) fn solve_canonical(
         INEXACT.with(|c| c.set(c.get() + 1));
         canon.x.clone()
     });
-    let fun = m.time.iter().zip(&xs).map(|(c, v)| c * v).sum();
+    let fun = s.time.iter().zip(&xs).map(|(c, v)| c * v).sum();
     Ok(Some((xs, fun)))
+}
+
+thread_local! {
+    /// True while [`PlacementContext::two_path_lp_corner_stage`] runs, so re-entrant aggregated
+    /// stage solves use the full lexicographic path.
+    static IN_REDUCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Aggregated stage MILPs solved by the two-path shortcut.
+    pub(crate) static TWO_PATH_SOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Stage MILPs solved by the LP-corner shortcut.
+    pub(crate) static LP_CORNER_SOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Two-path placements whose canonical vertex fell back to the solver's values.
+    pub(crate) static STAGE_VERTEX_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct ReducedGuard(bool);
+
+impl ReducedGuard {
+    fn new() -> Self {
+        Self(IN_REDUCED.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for ReducedGuard {
+    fn drop(&mut self) {
+        IN_REDUCED.with(|c| c.set(self.0));
+    }
 }
 
 #[cfg(test)]
 thread_local! {
     /// Solver path for tests: (presolve off, random seed). A placement must not depend on it.
     pub(crate) static TEST_SOLVER_PATH: std::cell::Cell<(bool, i32)> = const { std::cell::Cell::new((false, 0)) };
+    /// Test reference: both shortcuts disabled.
+    pub(crate) static SHORTCUTS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Canonical placements whose vertex couldn't be recomputed exactly (fell back to the
     /// solver's values).
     static INEXACT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2628,10 +2983,10 @@ mod tests {
             )
             .expect("model");
             let model = Inventory::from_spec(&spec);
-            let m = Machine::load(root.join("machines").join(format!("{machine_name}.yaml")))
+            let s = Machine::load(root.join("machines").join(format!("{machine_name}.yaml")))
                 .expect("machine")
                 .machine;
-            let cm = CostModel::new(&model, &m, Calib::default());
+            let cm = CostModel::new(&model, &s, Calib::default());
             let mut plan = Plan {
                 tp,
                 pp,
@@ -2771,19 +3126,19 @@ mod tests {
             prev.fill(None);
             let end = start + n as usize;
             for (l, &tid) in layer_types.iter().enumerate().take(end).skip(start) {
-                if let Some(m) = prev[tid] {
+                if let Some(s) = prev[tid] {
                     if engine {
                         row.clear();
                         for t in 1..nt {
                             let w = t as f64;
                             row.push((xi(l, 0, t), w * nt as f64));
                             row.push((xi(l, 1, t), w));
-                            row.push((xi(m, 0, t), -w * nt as f64));
-                            row.push((xi(m, 1, t), -w));
+                            row.push((xi(s, 0, t), -w * nt as f64));
+                            row.push((xi(s, 1, t), -w));
                         }
                         pb.add_row(0.0.., &row);
                     } else if let Some(p0) = ctx.first_slow_path {
-                        pb.add_row(0.0.., [(u[m * np + p0], 1.0), (u[l * np + p0], -1.0)]);
+                        pb.add_row(0.0.., [(u[s * np + p0], 1.0), (u[l * np + p0], -1.0)]);
                     }
                 }
                 prev[tid] = Some(l);
@@ -2874,10 +3229,10 @@ mod tests {
             )
             .expect("model");
             let model = Inventory::from_spec(&spec);
-            let m = Machine::load(root.join("machines").join(format!("{machine_name}.yaml")))
+            let s = Machine::load(root.join("machines").join(format!("{machine_name}.yaml")))
                 .expect("machine")
                 .machine;
-            let cm = CostModel::new(&model, &m, Calib::default());
+            let cm = CostModel::new(&model, &s, Calib::default());
             let mut plan = Plan {
                 tp,
                 pp,
@@ -2919,17 +3274,17 @@ mod tests {
 
         // High-latency slow path where union-mask rounding has a genuine latency gap (> 1e-7),
         // exercising the exact aggregated MIP fallback against the monolithic MILP.
-        let mut m = Machine::load(root.join("machines/h100-host.yaml"))
+        let mut s = Machine::load(root.join("machines/h100-host.yaml"))
             .expect("h100-host")
             .machine;
         // Amplify host path latency so paying it on extra layers is strictly suboptimal.
-        m.device.paths[1].latency_ns = crate::units::Nanos(500_000.0);
+        s.device.paths[1].latency_ns = crate::units::Nanos(500_000.0);
         // Shrink HBM so llama-3.1-8b spills ~25% of its layers to host.
-        m.device.tiers[0].capacity_bytes = crate::units::Bytes(12e9);
+        s.device.tiers[0].capacity_bytes = crate::units::Bytes(12e9);
         let spec = ModelSpec::from_hf_config_path(root.join("models/llama-3.1-8b/config.json"))
             .expect("llama-3.1-8b");
         let model = Inventory::from_spec(&spec);
-        let cm = CostModel::new(&model, &m, Calib::default());
+        let cm = CostModel::new(&model, &s, Calib::default());
         let plan = Plan {
             tp: 1,
             dp: 1,
@@ -2981,16 +3336,254 @@ mod tests {
         ]
     }
 
+    fn hal_plan_1(machine_name: &str) -> Plan {
+        let mut plan = Plan {
+            tp: 1,
+            pp: 1,
+            ..Plan::default()
+        };
+        if machine_name.starts_with("corsair") {
+            plan.weight_format = NumFormat::Mxint8;
+            plan.compute_format = Some(NumFormat::Mxint8);
+        }
+        plan
+    }
+
     fn load_case(model_name: &str, machine_name: &str) -> (Inventory, Machine) {
         let root = repo_root();
         let spec = ModelSpec::from_hf_config_path(
             root.join("models").join(model_name).join("config.json"),
         )
         .expect("model");
-        let m = Machine::load(root.join("machines").join(format!("{machine_name}.yaml")))
+        let s = Machine::load(root.join("machines").join(format!("{machine_name}.yaml")))
             .expect("machine")
             .machine;
-        (Inventory::from_spec(&spec), m)
+        (Inventory::from_spec(&spec), s)
+    }
+
+    /// The reduced aggregated solve takes the place of `solve_canonical` on machines with two
+    /// read paths and stages that split.
+    #[test]
+    fn reduced_two_path_stage_takes_the_reduced_path() {
+        let mut stages = 0;
+        let mut solved = 0;
+        for (model_name, machine_name) in [
+            ("llama-3.1-8b", "corsair-1card"),
+            ("llama-3.1-8b", "h100x8-nvlink"),
+            ("qwen3.5-4b", "corsair-1card"),
+            ("llama-3.1-70b", "h100x8-nvlink"),
+        ] {
+            let (model, s) = load_case(model_name, machine_name);
+            let cm = CostModel::new(&model, &s, Calib::default());
+            let mut plan = Plan {
+                tp: 1,
+                pp: 1,
+                ..Plan::default()
+            };
+            if machine_name.starts_with("corsair") {
+                plan.weight_format = NumFormat::Mxint8;
+                plan.compute_format = Some(NumFormat::Mxint8);
+            }
+            let state = State {
+                contexts: vec![4096.0; 8],
+                ..State::default()
+            };
+            let padded = cm.padded(&state).expect("padded");
+            let ctx = PlacementContext::new(&cm, &plan, &padded, Mode::Hal).expect("ctx");
+            let layer_types = cm.layer_types();
+            let sizes = plan
+                .stages(u32::try_from(layer_types.len()).expect("layer count fits u32"))
+                .expect("stages");
+            let mut start = 0usize;
+            for (s, &n) in sizes.iter().enumerate() {
+                let slice = &layer_types[start..start + n as usize];
+                start += n as usize;
+                let (has_emb, has_head) = (s == 0, s + 1 == sizes.len());
+                let t0 = TWO_PATH_SOLVED.with(std::cell::Cell::get);
+                ctx.solve_stage_milp(slice, has_emb, has_head)
+                    .expect("stage");
+                let reduced = TWO_PATH_SOLVED.with(std::cell::Cell::get) > t0;
+                stages += 1;
+                solved += usize::from(reduced);
+            }
+        }
+        assert!(stages > 0);
+        assert!(solved > 0, "no stage took the reduced path");
+    }
+
+    /// The two-path stage LP-corner shortcut agrees with the full lexicographic MILP on every
+    /// stage of the two-path cases, and on a stage whose relaxed optimum splits one integer
+    /// column between the corners (the wrong corner would cost 1.2 instead of 0.8).
+    #[test]
+    fn two_path_lp_corner_stage_matches_full_milp() {
+        let mut checked = 0;
+        let mut shortcut_stages = 0;
+        for (model_name, machine_name) in [
+            ("llama-3.1-8b", "corsair-1card"),
+            ("llama-3.1-8b", "h100x8-nvlink"),
+            ("qwen3.5-4b", "corsair-1card"),
+            ("llama-3.1-70b", "h100x8-nvlink"),
+        ] {
+            let (model, s) = load_case(model_name, machine_name);
+            let cm = CostModel::new(&model, &s, Calib::default());
+            let plan = hal_plan_1(machine_name);
+            let state = State {
+                contexts: vec![4096.0; 8],
+                ..State::default()
+            };
+            let padded = cm.padded(&state).expect("padded");
+            let ctx = PlacementContext::new(&cm, &plan, &padded, Mode::Hal).expect("ctx");
+            let layer_types = cm.layer_types();
+            let sizes = plan
+                .stages(u32::try_from(layer_types.len()).expect("layer count fits u32"))
+                .expect("stages");
+            let mut start = 0usize;
+            for (s, &n) in sizes.iter().enumerate() {
+                let slice = &layer_types[start..start + n as usize];
+                start += n as usize;
+                let (has_emb, has_head) = (s == 0, s + 1 == sizes.len());
+                let at = format!("{model_name}@{machine_name} stage {s}");
+                let t0 = TWO_PATH_SOLVED.with(std::cell::Cell::get);
+                let shortcut = ctx
+                    .solve_stage_milp(slice, has_emb, has_head)
+                    .expect("shortcut stage");
+                let used_shortcut = TWO_PATH_SOLVED.with(std::cell::Cell::get) > t0;
+                let prev = IN_REDUCED.with(|c| c.replace(true));
+                let full = ctx
+                    .solve_stage_milp(slice, has_emb, has_head)
+                    .expect("full stage");
+                IN_REDUCED.with(|c| c.set(prev));
+                let (shortcut, full) = match (shortcut, full) {
+                    (Some(shortcut), Some(full)) => (shortcut, full),
+                    (None, None) => continue,
+                    _ => panic!("{at}: feasibility differs"),
+                };
+                assert_eq!(shortcut.layers, full.layers, "{at}: layer fractions differ");
+                assert_eq!(shortcut.head, full.head, "{at}: head fractions differ");
+                assert_eq!(shortcut.emb, full.emb, "{at}: embedding differs");
+                assert_eq!(shortcut.draft, full.draft, "{at}: drafter differs");
+                assert_eq!(
+                    shortcut.obj_us.to_bits(),
+                    full.obj_us.to_bits(),
+                    "{at}: objective {} vs {}",
+                    shortcut.obj_us,
+                    full.obj_us
+                );
+                checked += 1;
+                shortcut_stages += usize::from(used_shortcut);
+            }
+        }
+        assert!(checked > 0);
+        assert!(shortcut_stages > 0, "no stage used the shortcut");
+
+        let mut milp = Milp::default();
+        let m_col = milp.add_column_with_integrality(0.0, 0.0..=1.0, true);
+        let z_col = milp.add_column(1.0, 0.0..);
+        milp.add_row(0.2.., [(z_col, 1.0), (m_col, -1.0)]);
+        milp.add_row(0.8.., [(z_col, 1.0), (m_col, 1.0)]);
+        let (model, s) = load_case("llama-3.1-8b", "corsair-1card");
+        let cm = CostModel::new(&model, &s, Calib::default());
+        let plan = hal_plan_1("corsair-1card");
+        let state = State {
+            contexts: vec![4096.0; 8],
+            ..State::default()
+        };
+        let padded = cm.padded(&state).expect("padded");
+        let ctx = PlacementContext::new(&cm, &plan, &padded, Mode::Hal).expect("ctx");
+        let Some((shortcut, _)) = ctx.two_path_lp_corner_stage(&milp).expect("corner LP") else {
+            panic!("no corner solution");
+        };
+        let (full, full_time) = solve_canonical(&milp, None)
+            .expect("full MILP")
+            .expect("feasible full MILP");
+        let shortcut_time: f64 = milp.time.iter().zip(&shortcut).map(|(c, v)| c * v).sum();
+        assert!(
+            (shortcut_time - full_time).abs() <= 1e-9,
+            "corner time {shortcut_time} vs full time {full_time}"
+        );
+        assert_eq!(
+            shortcut, full,
+            "fractional corner placement differs from full MILP"
+        );
+        assert_eq!(shortcut[m_col], 0.0);
+        assert_eq!(shortcut[z_col], 0.8);
+        assert_eq!(
+            STAGE_VERTEX_FALLBACKS.with(std::cell::Cell::get),
+            0,
+            "a two-path corner vertex fell back to the solver's values"
+        );
+    }
+
+    #[test]
+    fn two_path_shortcut_keeps_feasible_placement() {
+        let (model, s) = load_case("llama-3.1-8b", "corsair-1card");
+        let cm = CostModel::new(&model, &s, Calib::default());
+        let plan = hal_plan_1("corsair-1card");
+        let state = State {
+            contexts: vec![4096.0; 8],
+            ..State::default()
+        };
+        let padded = cm.padded(&state).expect("padded");
+        let ctx = PlacementContext::new(&cm, &plan, &padded, Mode::Hal).expect("ctx");
+
+        let mut s2 = Milp::default();
+        let x1 = s2.add_column_with_integrality(1e-7, 0.0..=1.0, true);
+        let x2 = s2.add_column_with_integrality(1e-7, 0.0..=1.0, true);
+        let w = s2.add_column_with_integrality(1e-7, 0.0..=1.0, true);
+        let z = s2.add_column(1e-7, 0.0..);
+        s2.add_row(1.0..=1.0, [(x1, 1.0), (x2, 1.0), (w, 1.0)]);
+        s2.add_row(0.0.., [(z, 1.0), (x1, -1.0), (x2, 0.6), (w, 0.6)]);
+        let full = solve_canonical(&s2, None).expect("full").expect("feasible");
+        let got = ctx.two_path_lp_corner_stage(&s2).expect("corner");
+        if let Some((xs, _)) = got {
+            let t: f64 = s2.time.iter().zip(&xs).map(|(c, v)| c * v).sum();
+            assert!(
+                (t - full.1).abs() <= 1e-9 * full.1.abs().max(1.0),
+                "shortcut {t:e} vs full {:e}",
+                full.1
+            );
+        }
+    }
+
+    #[test]
+    fn two_path_shortcut_s1_duals_do_not_infeasible() {
+        // S1 control (review round 1): the fixed LP at (m,n)=(4,0) has count duals (2,4);
+        // applying them as bounds of the original MILP infeasible; the shortcut must still
+        // return a feasible optimum at the full MILP time.
+        let mut s1 = Milp::default();
+        let m = s1.add_column_with_integrality(0.1, 0.0..=4.0, true);
+        let n = s1.add_column_with_integrality(0.1, 0.0..=4.0, true);
+        let x = s1.add_column(1.0, 0.0..=4.0);
+        let y = s1.add_column(1.0, 0.0..=4.0);
+        let z = s1.add_column(3.0, 0.0..=4.0);
+        s1.add_row(4.0..=4.0, [(m, 1.0), (n, 1.0)]);
+        s1.add_row(-4.0..=0.0, [(x, 1.0), (m, -1.0)]);
+        s1.add_row(-4.0..=0.0, [(y, 1.0), (n, -1.0)]);
+        s1.add_row(-4.0..=0.0, [(z, 1.0), (n, -1.0)]);
+        s1.add_row(0.0..=3.0, [(x, 1.0), (y, 1.0)]);
+        s1.add_row(0.0..=4.0, [(z, 1.0)]);
+        let full = solve_canonical(&s1, None).expect("full").expect("feasible");
+        let (model, s) = load_case("llama-3.1-8b", "corsair-1card");
+        let cm = CostModel::new(&model, &s, Calib::default());
+        let plan = hal_plan_1("corsair-1card");
+        let state = State {
+            contexts: vec![4096.0; 8],
+            ..State::default()
+        };
+        let padded = cm.padded(&state).expect("padded");
+        let ctx = PlacementContext::new(&cm, &plan, &padded, Mode::Hal).expect("ctx");
+        let got = ctx.two_path_lp_corner_stage(&s1).expect("corner");
+        match got {
+            None => panic!("eligible two-path MILP was rejected"),
+            Some((xs, _)) => {
+                let t: f64 = s1.time.iter().zip(&xs).map(|(c, v)| c * v).sum();
+                assert!(
+                    (t - full.1).abs() <= 1e-9 * full.1.abs().max(1.0),
+                    "shortcut {t} vs full {}",
+                    full.1
+                );
+            }
+        }
     }
 
     #[test]
@@ -2998,8 +3591,8 @@ mod tests {
         let paths = [(false, 0), (true, 0), (false, 7), (true, 12345)];
         let mut checked = 0;
         for (model_name, machine_name, tp, pp, conc, ctx_len) in spilling_cases() {
-            let (model, m) = load_case(model_name, machine_name);
-            let cm = CostModel::new(&model, &m, Calib::default());
+            let (model, s) = load_case(model_name, machine_name);
+            let cm = CostModel::new(&model, &s, Calib::default());
             let mut plan = Plan {
                 tp,
                 pp,
@@ -3056,6 +3649,388 @@ mod tests {
             INEXACT.with(std::cell::Cell::get),
             0,
             "a canonical vertex fell back to the solver's values"
+        );
+    }
+
+    struct SplitMix(u64);
+
+    impl SplitMix {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn f(&mut self) -> f64 {
+            let x = u32::try_from(self.next() >> 32).expect("32 bits");
+            f64::from(x) / 4_294_967_296.0
+        }
+    }
+
+    fn random_stage_milp(rng: &mut SplitMix) -> Milp {
+        let mut s = Milp::default();
+        let n_groups = if rng.next().is_multiple_of(10) { 2 } else { 1 };
+        for _ in 0..n_groups {
+            let n_masks = match rng.next() % 4 {
+                0 | 1 => 3,
+                2 => 5,
+                _ => 7,
+            };
+            let cnt = 2 + usize::try_from(rng.next() % 4).expect("small count");
+            let cnt_f = u16::try_from(cnt).expect("small count");
+            let cnt_f = f64::from(cnt_f);
+            let mut group = Vec::new();
+            let mut caps = [Vec::new(), Vec::new()];
+            let mut cap_rhs = [0.0_f64, 0.0_f64];
+            let masks = u64::try_from(n_masks).expect("mask count");
+            let a = usize::try_from(rng.next() % masks).expect("mask index");
+            let mut b = usize::try_from(rng.next() % masks).expect("mask index");
+            if b == a {
+                b = (a + 1) % n_masks;
+            }
+            let w = 0.3 + 0.4 * rng.f();
+            let flat = !rng.next().is_multiple_of(4);
+            let cheap_d = 0.5 + rng.f() * 5.0;
+            let coeffs: Vec<[f64; 2]> = (0..n_masks)
+                .map(|_| [0.05 + rng.f() * 3.0, 0.05 + rng.f() * 3.0])
+                .collect();
+            for r in 0..2 {
+                let mix = w * coeffs[a][r] + (1.0 - w) * coeffs[b][r];
+                cap_rhs[r] = cnt_f * mix * (1.0 + 0.15 * rng.f());
+            }
+            for (j, coeff) in coeffs.iter().enumerate() {
+                let mcol = s.add_column_with_integrality(0.0, 0.0..=cnt_f, true);
+                s.set_canon(mcol, rng.f() * 1e-3);
+                let zcol = s.add_column(1.0, 0.0..);
+                let d = if flat {
+                    if a == j || b == j || rng.next().is_multiple_of(4) {
+                        cheap_d
+                    } else {
+                        cheap_d * (1.0 + 0.5 * rng.f())
+                    }
+                } else {
+                    0.5 + rng.f() * 5.0
+                };
+                s.add_row(0.0.., [(zcol, 1.0), (mcol, -d)]);
+                for r in 0..2 {
+                    caps[r].push((mcol, coeff[r]));
+                }
+                group.push(mcol);
+            }
+            s.add_row(
+                cnt_f..=cnt_f,
+                group.iter().map(|&j| (j, 1.0)).collect::<Vec<_>>(),
+            );
+            for r in 0..2 {
+                s.add_row(..=cap_rhs[r], caps[r].clone());
+            }
+        }
+        s
+    }
+
+    fn full_time_mip(s: &Milp) -> f64 {
+        solve_exact(s.problem(false), true, None)
+            .expect("full MILP")
+            .expect("feasible full MILP")
+            .fun
+    }
+
+    #[test]
+    fn lp_corner_shortcut_matches_highs_on_randomized_stage_instances() {
+        let mut rng = SplitMix(0x5eed_2026_c0de_0001);
+        let mut checked = 0;
+        let mut accepted = 0;
+        let mut fallbacks = 0;
+        let mut max_diff: f64 = 0.0;
+        for case in 0..1000 {
+            let s = random_stage_milp(&mut rng);
+            for canonical in [false, true] {
+                let mut relaxed = s.clone();
+                relaxed.relax();
+                let lp = solve_exact(relaxed.problem(canonical), false, None)
+                    .expect("relaxation")
+                    .expect("feasible relaxation");
+                let integral = s
+                    .int
+                    .iter()
+                    .zip(&lp.x)
+                    .all(|(&i, &v)| !i || (v - v.round()).abs() <= 1e-9);
+                if !integral {
+                    let fast = solve_mip_at_lp_corners(&s, canonical, &lp).expect("shortcut");
+                    if let Some(a) = fast {
+                        accepted += 1;
+                        let full = solve_exact(s.problem(canonical), true, None)
+                            .expect("full MILP")
+                            .expect("feasible full MILP");
+                        let diff = (a.fun - full.fun).abs();
+                        max_diff = max_diff.max(diff);
+                        assert!(
+                            diff <= 1e-8 * full.fun.abs().max(1.0),
+                            "case {case} canonical {canonical}: shortcut {} vs HiGHS {}",
+                            a.fun,
+                            full.fun
+                        );
+                    } else {
+                        fallbacks += 1;
+                    }
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked == 2000, "expected 2000 cases, ran {checked}");
+        assert!(accepted >= 100, "shortcut accepted only {accepted} cases");
+        assert!(
+            fallbacks >= 100,
+            "shortcut fell back only {fallbacks} cases"
+        );
+        assert!(
+            max_diff <= 1e-8,
+            "shortcut objective differed from HiGHS by {max_diff}"
+        );
+    }
+
+    #[test]
+    fn lp_corner_shortcut_canonical_matches_highs_without_start_hint() {
+        let mut rng = SplitMix(0x5eed_2026_c0de_0002);
+        let mut accepted = 0;
+        for case in 0..200 {
+            let s = random_stage_milp(&mut rng);
+            let mut relaxed = s.clone();
+            relaxed.relax();
+            let lp = solve_exact(relaxed.problem(false), false, None)
+                .expect("relaxation")
+                .expect("feasible relaxation");
+            let integral = s
+                .int
+                .iter()
+                .zip(&lp.x)
+                .all(|(&i, &v)| !i || (v - v.round()).abs() <= 1e-9);
+            if integral
+                || solve_mip_at_lp_corners(&s, false, &lp)
+                    .expect("shortcut")
+                    .is_none()
+            {
+                continue;
+            }
+            accepted += 1;
+            let fast = solve_canonical(&s, None).expect("shortcut canonical");
+            let full = solve_exact(
+                {
+                    let mut held = s.clone();
+                    let first = solve_exact(s.problem(false), true, None)
+                        .expect("full time MILP")
+                        .expect("feasible");
+                    let rounded: f64 = (0..s.time.len())
+                        .map(|j| {
+                            s.time[j]
+                                * if s.int[j] {
+                                    first.x[j].round()
+                                } else {
+                                    first.x[j]
+                                }
+                        })
+                        .sum();
+                    let bound =
+                        first.fun.max(rounded) * (1.0 + CANON_REL_SLACK) + CANON_ABS_SLACK_US;
+                    let time_cols: Vec<_> = (0..s.time.len())
+                        .filter(|&j| s.time[j] != 0.0)
+                        .map(|j| (j, s.time[j]))
+                        .collect();
+                    held.add_row(..=bound, time_cols);
+                    held
+                }
+                .problem(true),
+                true,
+                None,
+            )
+            .expect("full canonical MILP")
+            .expect("feasible");
+            let full_canon: f64 = s.canon.iter().zip(&full.x).map(|(c, v)| c * v).sum();
+            let (fast_x, _) = fast.expect("shortcut feasible");
+            let full_time: f64 = s.time.iter().zip(&full.x).map(|(c, v)| c * v).sum();
+            let fast_time: f64 = s.time.iter().zip(&fast_x).map(|(c, v)| c * v).sum();
+            let fast_canon: f64 = s.canon.iter().zip(&fast_x).map(|(c, v)| c * v).sum();
+            assert!(
+                (fast_time - full_time).abs() <= 1e-8 * full_time.abs().max(1.0),
+                "case {case}: time {fast_time} vs {full_time}"
+            );
+            assert!(
+                (fast_canon - full_canon).abs() <= 1e-8 * full_canon.abs().max(1.0),
+                "case {case}: canonical {fast_canon} vs {full_canon}"
+            );
+        }
+        assert!(
+            accepted >= 20,
+            "shortcut accepted only {accepted} randomized stages"
+        );
+    }
+
+    fn adversarial_far_corner_milp() -> Milp {
+        let mut s = Milp::default();
+        let m1 = s.add_column_with_integrality(0.0, 0.0..=32.0, true);
+        let m2 = s.add_column_with_integrality(0.0, 0.0..=32.0, true);
+        let m3 = s.add_column_with_integrality(0.0, 0.0..=32.0, true);
+        s.add_row(32.0..=32.0, [(m1, 1.0), (m2, 1.0), (m3, 1.0)]);
+        let z1 = s.add_column(1.0, 0.0..);
+        let z2 = s.add_column(0.001, 0.0..);
+        s.add_row(18.6.., [(z1, 1.0), (m2, -1.0), (m1, 3.0)]);
+        s.add_row(-18.6.., [(z1, 1.0), (m2, 1.0), (m1, -3.0)]);
+        s.add_row(-9.3.., [(z2, 1.0), (m1, -1.0)]);
+        s.add_row(9.3.., [(z2, 1.0), (m1, 1.0)]);
+        s
+    }
+
+    #[test]
+    fn lp_corner_shortcut_falls_back_on_adversarial_stages() {
+        let far = adversarial_far_corner_milp();
+        let mut relaxed = far.clone();
+        relaxed.relax();
+        let lp = solve_exact(relaxed.problem(false), false, None)
+            .expect("relaxation")
+            .expect("feasible relaxation");
+        assert!(
+            solve_mip_at_lp_corners(&far, false, &lp)
+                .expect("shortcut")
+                .is_none(),
+            "a corner that misses the relaxation bound must fall back to HiGHS"
+        );
+        let fast = solve_mip(&far, false, None)
+            .expect("shortcut MILP")
+            .expect("feasible MILP");
+        let full = full_time_mip(&far);
+        assert!(
+            (fast.fun - full).abs() <= 1e-9 && (fast.fun - 0.4003).abs() <= 1e-9,
+            "adversarial MILP: shortcut {} vs HiGHS {}",
+            fast.fun,
+            full
+        );
+        assert_eq!(
+            [fast.x[0].round(), fast.x[1].round(), fast.x[2].round()],
+            [9.0, 8.0, 15.0]
+        );
+
+        let mut non_unit = Milp::default();
+        let a = non_unit.add_column_with_integrality(1.0, 0.0..=1.0, true);
+        let b = non_unit.add_column_with_integrality(2.0, 0.0..=1.0, true);
+        non_unit.add_row(1.0..=1.0, [(a, 2.0), (b, 1.0)]);
+        let mut relaxed = non_unit.clone();
+        relaxed.relax();
+        let lp = solve_exact(relaxed.problem(false), false, None)
+            .expect("relaxation")
+            .expect("feasible relaxation");
+        assert!(
+            solve_mip_at_lp_corners(&non_unit, false, &lp)
+                .expect("shortcut")
+                .is_none()
+        );
+        let got = solve_mip(&non_unit, false, None)
+            .expect("shortcut MILP")
+            .expect("feasible MILP");
+        assert!((got.fun - full_time_mip(&non_unit)).abs() <= 1e-9);
+
+        let mut uncovered = Milp::default();
+        let a = uncovered.add_column_with_integrality(0.0, 0.0..=1.0, true);
+        let b = uncovered.add_column_with_integrality(1.0, 0.0..=1.0, true);
+        let z = uncovered.add_column(100.0, 0.0..=1.0);
+        uncovered.add_row(1.0..=1.0, [(a, 1.0)]);
+        uncovered.add_row(0.5.., [(b, 1.0), (z, 1.0)]);
+        let mut relaxed = uncovered.clone();
+        relaxed.relax();
+        let lp = solve_exact(relaxed.problem(false), false, None)
+            .expect("relaxation")
+            .expect("feasible relaxation");
+        assert!(
+            solve_mip_at_lp_corners(&uncovered, false, &lp)
+                .expect("shortcut")
+                .is_none()
+        );
+        let got = solve_mip(&uncovered, false, None)
+            .expect("shortcut MILP")
+            .expect("feasible MILP");
+        assert!((got.fun - full_time_mip(&uncovered)).abs() <= 1e-9);
+    }
+
+    #[test]
+    fn three_path_sn40l_stage_lp_corner_matches_full_milp() {
+        let root = repo_root();
+        let spec = ModelSpec::from_hf_config_path(root.join("models/llama-3.1-405b/config.json"))
+            .expect("model");
+        let model = Inventory::from_spec(&spec);
+        let mut s = Machine::load(root.join("machines/sn40l-16.yaml"))
+            .expect("machine")
+            .machine;
+        s.topology.push(crate::machine::TopologyLevel {
+            level: "cluster".to_owned(),
+            devices: 4,
+            bytes_per_s: crate::units::BytesPerS(50e9),
+            hop_ns: crate::units::Nanos(5000.0),
+            shared: false,
+            link_bytes_per_s: None,
+            source: None,
+        });
+        s.device_count *= 4;
+        assert_eq!(s.device_count, 64);
+        let cm = CostModel::new(&model, &s, Calib::default());
+        let plan = Plan {
+            tp: 16,
+            pp: 4,
+            dp: 1,
+            weight_format: NumFormat::Bf16,
+            kv_format: NumFormat::Bf16,
+            ..Plan::default()
+        };
+        let state = State {
+            contexts: vec![4096.0; 64],
+            ..State::default()
+        };
+        let padded = cm.padded(&state).expect("padded");
+        let ctx = PlacementContext::new(&cm, &plan, &padded, Mode::Hal).expect("ctx");
+        let layer_types = cm.layer_types();
+        let sizes = plan
+            .stages(u32::try_from(layer_types.len()).expect("layer count fits u32"))
+            .expect("stages");
+        let mut start = 0usize;
+        let mut shortcut_stages = 0;
+        for (s, &n) in sizes.iter().enumerate() {
+            let slice = &layer_types[start..start + n as usize];
+            start += n as usize;
+            let (has_emb, has_head) = (s == 0, s + 1 == sizes.len());
+            let t0 = LP_CORNER_SOLVED.with(std::cell::Cell::get);
+            let sol = ctx
+                .solve_stage_milp(slice, has_emb, has_head)
+                .expect("shortcut stage");
+            if LP_CORNER_SOLVED.with(std::cell::Cell::get) > t0 {
+                shortcut_stages += 1;
+            }
+            let prev = SHORTCUTS_DISABLED.with(|c| c.replace(true));
+            let full = ctx
+                .solve_stage_milp(slice, has_emb, has_head)
+                .expect("full stage");
+            SHORTCUTS_DISABLED.with(|c| c.set(prev));
+            match (&sol, &full) {
+                (None, None) => {}
+                (Some(a), Some(b)) => {
+                    assert_eq!(a.layers, b.layers, "stage {s}: layer fractions differ");
+                    assert_eq!(a.head, b.head, "stage {s}: head fractions differ");
+                    assert_eq!(a.emb, b.emb, "stage {s}: embedding differs");
+                    assert_eq!(a.draft, b.draft, "stage {s}: drafter differs");
+                    assert_eq!(
+                        a.obj_us.to_bits(),
+                        b.obj_us.to_bits(),
+                        "stage {s}: objective {} vs {}",
+                        a.obj_us,
+                        b.obj_us
+                    );
+                }
+                _ => panic!("stage {s}: feasibility differs"),
+            }
+        }
+        assert!(
+            shortcut_stages == sizes.len(),
+            "three-path stages took the shortcut only {shortcut_stages} of {} times",
+            sizes.len()
         );
     }
 }
