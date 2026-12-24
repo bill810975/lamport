@@ -252,3 +252,91 @@ def test_a_published_range_is_taken_at_its_midpoint(tmp_path: Path) -> None:
     doc["memory"]["stacked_dram"] = {"price": 10, "range": [10, 14], "per": "1GB", "source": SRC}
     with pytest.raises(ValueError, match=r"memory\.stacked_dram\.price"):
         load_silicon(_write(tmp_path, doc))
+
+
+def _bonded_doc() -> dict[str, Any]:
+    doc: dict[str, Any] = json.loads(json.dumps(DOC))
+    del doc["memory"]
+    doc["wafer_bonded"] = {
+        "dram_wafer_price": {"value": 3000, "source": SRC},
+        "bond_wafer_price": {"value": 1000, "source": SRC},
+        "bond_yield": {"value": 0.95, "source": SRC},
+        "dram_wafer_yield": {"value": 0.975, "source": SRC},
+        "defect_density_per_cm2": {"value": 0.06, "source": SRC},
+        "attach_yield": {"value": 0.99, "source": SRC},
+        "layer_per_area": {"value": 0.1e9, "source": SRC},
+        "max_layers": {"value": 4, "source": SRC},
+        "test_price": {"value": 500, "source": SRC},
+        "scribe_mm": {"value": 0.2, "source": SRC},
+        "edge_loss_mm": {"value": 5, "source": SRC},
+    }
+    return doc
+
+
+def test_wafer_bonded_stack_needs_no_per_byte_price(tmp_path: Path) -> None:
+    doc = _bonded_doc()
+    book = load_silicon(_write(tmp_path, doc))
+    m = sizing.vary(machine.load(FRACTILE).data, "tier.stacked_dram.capacity_bytes", 100e9)
+    layers, layer = book.stacked_layers(m)
+    b = book.breakdown(m)
+    a = b["chiplet_area_mm2"]
+    assert layers == 4 and layer == pytest.approx(0.1e9 * a)
+    sites = min(book.dies_per_wafer(a), book.bonded_sites(a))
+    y = book.yield_(a) * 0.975 * (1 + a * 0.0006 / book.alpha) ** -book.alpha
+    stack = ((book.wafer_price + layers * 4000) / sites + 500) / (
+        y * 0.95**layers * 0.99)  # fmt: skip
+    assert b["memory"] == pytest.approx(stack - book.die_cost(a))
+    assert b["memory"] > 0
+    m2 = sizing.vary(m, "tier.stacked_dram.capacity_bytes", 300e9)
+    assert book.breakdown(m2)["memory"] > b["memory"]
+
+
+def test_wafer_bonded_layers_never_exceed_max_layers_at_capacity_boundary(
+    tmp_path: Path,
+) -> None:
+    doc = _bonded_doc()
+    wb = doc["wafer_bonded"]
+    density = 8e9 / 254.58
+    wb["layer_per_area"] = {"value": density, "source": SRC}
+    wb["test_price"] = {"value": 0, "source": SRC}
+    book = load_silicon(_write(tmp_path, doc))
+    m = machine.load(FRACTILE).data
+    for param, value in [
+        ("tier.sram.capacity_bytes", 1e6),
+        ("peak.bf16", 1e9),
+        ("tier.stacked_dram.read_bytes_per_s", 1e6),
+        ("tier.stacked_dram.capacity_bytes", 16.4e9 + 0.123),
+    ]:
+        m = sizing.vary(m, param, value)
+    layers, layer = book.stacked_layers(m)
+    floor = (16.4e9 + 0.123) / (4 * density)
+    assert book.breakdown(m)["area_mm2"] == pytest.approx(floor)
+    assert layers == 4
+    assert layer == pytest.approx(density * floor)
+
+
+def test_wafer_bonded_keeps_other_memory_and_stays_monotone(tmp_path: Path) -> None:
+    doc = _bonded_doc()
+    doc["memory"] = {"hbm": {"price": 8, "per": "1GB", "source": SRC}}
+    doc["area"]["memory_interface"]["hbm"] = {"mm2": 10, "per": "1TB/s", "source": SRC}
+    book = load_silicon(_write(tmp_path, doc))
+    m = sizing.vary(machine.load(FRACTILE).data, "tier.stacked_dram.capacity_bytes", 100e9)
+    m["device"]["tiers"].append(
+        {"name": "hbm", "kind": "hbm", "path": "stack", "capacity_bytes": 8_000_000_000.0}
+    )
+    book.check(m)
+    doc["memory"] = {}
+    plain = load_silicon(_write(tmp_path, doc))
+    no_hbm = {**m, "device": {**m["device"], "tiers": m["device"]["tiers"][:-1]}}
+    assert book.breakdown(m)["memory"] == pytest.approx(
+        plain.breakdown(no_hbm)["memory"] + 8.0 * 8)  # fmt: skip
+    costs = [book.per_device(sizing.vary(m, "tier.sram.capacity_bytes", v * 1e9))
+             for v in (0.1, 0.25, 0.5, 1, 2, 3, 4, 6)]  # fmt: skip
+    assert all(b > a for a, b in itertools.pairwise(costs))
+
+
+def test_wafer_bonded_and_memory_price_are_exclusive(tmp_path: Path) -> None:
+    doc = _bonded_doc()
+    doc["memory"] = {"stacked_dram": {"price": 10, "per": "1GB", "source": SRC}}
+    with pytest.raises(ValueError, match="not both"):
+        load_silicon(_write(tmp_path, doc))

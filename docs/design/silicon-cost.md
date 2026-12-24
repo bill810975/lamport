@@ -44,6 +44,33 @@ The figures are illustrative; the shape of that trade-off is the kind of answer 
 - Host memory, NVMe and remote stores are system costs and aren't counted.
 - An off-die memory kind on the machine that the file doesn't price, or gives no interface area for, is refused rather than costed at zero.
 
+### Wafer-bonded stacked DRAM (`wafer_bonded`)
+
+A file may price its `stacked_dram` tier from its components instead of a per-byte price: a
+`wafer_bonded` section with `dram_wafer_price`, `bond_wafer_price`, `bond_yield`,
+`dram_wafer_yield`, `defect_density_per_cm2`, `attach_yield`, `layer_per_area`, `test_price`,
+`scribe_mm`, `edge_loss_mm` and `max_layers`. It replaces `memory.stacked_dram` (giving both is
+refused). One bonded layer on a die of area `a` holds `layer_per_area · a` bytes. A tier bonds
+`L = max_layers` whole layers (0 for an empty tier), and its footprint is at least
+`capacity_bytes / (max_layers · layer_per_area)`, so those layers hold the tier. The layer count
+does not shrink as logic area grows, so the cost never falls. The capacity boundary is rounded
+with a tolerance and capped at `max_layers`, so a footprint at the floor never asks for
+`max_layers + 1`. Per die of area `a` (each logic die of a chiplet split carries its own stack),
+one bonded stack costs
+
+`((wafer price + L · (dram wafer price + bond wafer price)) / sites(a) + test price) / (yield(a) · dram_wafer_yield · DRAM yield(a) · bond_yield^L · attach_yield)`
+
+where the `L` whole DRAM layers and bonding steps are paid whole, and the test price is charged
+once per bonded stack outside the wafer-site division (AccelStack Eq. 13's `C_test` per diced 3D
+stack). `DRAM yield(a)` is the logic yield formula with the DRAM defect density (one systematic
+factor for the stack, AccelStack Eq. 13), `sites(a)` is the matched-wafer site count with the
+scribe lane and edge loss, floored, and `layer_per_area` is the layer's bytes per mm². The memory
+line is `n · (stack − bare logic die cost)`, keeping scrapped logic in the stack and not charging
+the bare die twice; the stack price includes the logic wafer, and the die footprint is
+`max(logic area, capacity_bytes / (max_layers · layer_per_area))`. A file opting in must give
+`area.memory_interface.stacked_dram`, and `wafer_bonded` works with no `memory` section at all.
+Files without the section are costed exactly as before.
+
 **Design rules.** A machine whose die exceeds the reticle (even split into the most chiplets allowed), or whose power exceeds `cap_w`, is excluded. The search still plans it, because its TPOT is real and pruning may use it, but it can't be the answer. The output says how many planned machines broke a rule.
 
 ## Exactness

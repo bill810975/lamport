@@ -16,6 +16,10 @@ Per device (``docs/design/silicon-cost.md``):
   binomial, ``(1 + A*D0/alpha)^-alpha``.
 - **Memory** = Σ off-die tier capacity · price per byte (HBM, LPDDR, stacked DRAM, ...).
   Host memory, NVMe and remote stores are system costs and aren't counted.
+- **Wafer-bonded stacked DRAM** (optional, ``wafer_bonded``): the stacked-DRAM tier is priced
+  from its components as ``max_layers`` whole layers bonded onto the logic wafer, not per byte,
+  in matched-wafer sites, with the test price charged per bonded stack. The bonded footprint
+  grows to hold the tier within that cap and the layer count does not shrink with logic area.
 - **Packaging** = a fixed price per device + a price per mm² of die (interposer and substrate).
 - **Chiplets** (optional): the logic area may be split into up to ``max`` chiplets, each with
   a die-to-die overhead and an assembly cost; the cheapest count whose dies fit the reticle is
@@ -47,7 +51,7 @@ ON_DIE = ("sram",)
 OFF_DIE = ("hbm", "gddr", "lpddr", "ddr", "stacked_dram")
 SYSTEM = ("host", "nvme", "remote_store")
 _TOP = {"schema", "description", "currency", "wafer", "area", "memory", "packaging", "power",
-        "energy", "chiplets"}  # fmt: skip
+        "energy", "chiplets", "wafer_bonded"}  # fmt: skip
 
 
 def _src(d: Mapping[str, Any], where: str) -> None:
@@ -103,6 +107,11 @@ def _midpoint(d: Mapping[str, Any], value_key: str, where: str) -> None:
             f"{where}.{value_key} is {d[value_key]}, but a range is taken at its midpoint: "
             f"{mid:g} for [{lo:g}, {hi:g}]"
         )
+
+
+def _cap(d: Mapping[str, Any], where: str) -> float:
+    """A capacity figure: ``value`` in bytes."""
+    return _figure(d, "value", where, positive=True)
 
 
 def _per(d: Mapping[str, Any], dim: str | None, where: str) -> float:
@@ -165,6 +174,10 @@ class SiliconBook:
     max_chiplets: int = 1  # split the die into up to this many chiplets (1: monolithic)
     chiplet_overhead_mm2: float = 0.0  # per chiplet when split: die-to-die PHY, duplicated logic
     chiplet_assembly: float = 0.0  # per chiplet when split: bonding, test, assembly
+    wafer_diameter_mm: float = 0.0  # the wafer the file was loaded from
+    wafer_bonded: dict[str, float] | None = None  # DRAM layers bonded on the logic wafer
+    bonded_scribe_mm: float = 0.0  # dicing street between bonded sites
+    bonded_edge_loss_mm: float = 0.0  # unusable edge of the bonded DRAM wafers
     notes: tuple[str, ...] = field(default_factory=tuple)
 
     # --- the machine's resources ---
@@ -202,12 +215,80 @@ class SiliconBook:
                              "silicon file sizes compute area by")  # fmt: skip
         return float(peaks[self.compute_format])
 
+    def _bonded_tiers(self, m: dict[str, Any]) -> list[dict[str, Any]]:
+        if self.wafer_bonded is None:
+            return []
+        return [t for t in self._tiers(m) if t["kind"] == "stacked_dram"]
+
+    def _layer_bytes(self, area: float, tier: dict[str, Any], bonded_bits: float) -> float:
+        """Bytes one bonded layer holds on a die of ``area`` mm²: the layer's capacity per mm²
+        times the die area."""
+        wb = self.wafer_bonded
+        assert wb is not None
+        return wb["layer_per_area"] * area
+
+    def _layers(self, area: float, tier: dict[str, Any], bonded_bits: float) -> int:
+        cap = float(tier["capacity_bytes"])
+        if not cap:
+            return 0
+        wb = self.wafer_bonded
+        assert wb is not None
+        ratio = cap / self._layer_bytes(area, tier, bonded_bits)
+        layers = math.ceil(ratio - 1e-9 * max(1.0, ratio))
+        return min(max(layers, 1), int(wb["max_layers"]))
+
+    def _bonded_bits(self, tiers: list[dict[str, Any]]) -> float:
+        """Capacity of the ``stacked_dram`` tiers the bonded stack carries (each tier at most
+        once, on its first tier of that kind)."""
+        return sum(float(t["capacity_bytes"]) for i, t in enumerate(tiers)
+                   if not any(u["kind"] == t["kind"] for u in tiers[:i]))  # fmt: skip
+
+    def stacked_layers(self, m: dict[str, Any]) -> tuple[int, float]:
+        """The bonded DRAM layers the device needs and the bytes one holds on its logic die, or
+        (0, 0.0) when the file prices stacked DRAM per byte or the machine has no such tier."""
+        tiers = self._bonded_tiers(m)
+        if not tiers:
+            return 0, 0.0
+        bits = self._bonded_bits(tiers)
+        _, area, _ = self._bonded_split(sum(self.area_mm2(m).values()), tiers, bits)
+        first = tiers[0]
+        wb = self.wafer_bonded
+        assert wb is not None
+        floor = float(first["capacity_bytes"]) / (wb["max_layers"] * wb["layer_per_area"])
+        return self._layers(floor, first, bits), self._layer_bytes(area, first, bits)
+
+    def _bonded_split(
+        self, logic: float, tiers: list[dict[str, Any]], bits: float
+    ) -> tuple[int, float, float]:
+        """Cheapest split of ``logic`` mm² into chiplets whose dies fit the reticle, each with
+        its bonded stack: ``(chiplets, area per die, cost)``; the whole logic as one die when
+        none fits (excluded as over the reticle)."""
+        wb = self.wafer_bonded
+        assert wb is not None
+        floor = bits / (wb["max_layers"] * wb["layer_per_area"])
+        best: tuple[int, float, float] | None = None
+        for n in range(1, self.max_chiplets + 1):
+            a = max(logic if n == 1 else logic / n + self.chiplet_overhead_mm2, floor)
+            if a > self.reticle_mm2:
+                continue
+            c = n * (self._bonded_stack(a, tiers, bits)
+                     + (self.chiplet_assembly if n > 1 else 0.0))  # fmt: skip
+            if best is None or c < best[2]:
+                best = (n, a, c)
+        if best is not None:
+            return best
+        a = max(logic, floor)
+        return (1, a, self._bonded_stack(a, tiers, bits))
+
     def check(self, m: dict[str, Any]) -> None:
-        """Refuse a machine with a device memory kind the file doesn't cost."""
+        """Refuse a machine with a device memory kind the file doesn't cost or that lacks its
+        interface area."""
         for t in self._tiers(m):
             k = t["kind"]
-            if k in OFF_DIE and k not in self.memory_price_per_byte:
-                raise ValueError(f"tier {t['name']!r} is {k}, which the silicon file doesn't price")
+            priced = k == "stacked_dram" and self.wafer_bonded is not None
+            if k in OFF_DIE and not priced and k not in self.memory_price_per_byte:
+                raise ValueError(f"tier {t['name']!r} is {k}, which the silicon file doesn't "
+                                 "price")  # fmt: skip
             if k in OFF_DIE and k not in self.interface_mm2_per_bps:
                 raise ValueError(f"tier {t['name']!r} is {k}: the silicon file gives no interface "
                                  "area for it")  # fmt: skip
@@ -232,8 +313,11 @@ class SiliconBook:
         d = self.usable_diameter_mm
         return max(math.pi * (d / 2) ** 2 / area - math.pi * d / math.sqrt(2 * area), 0.0)
 
+    def _yield(self, area: float, d0_per_mm2: float) -> float:
+        return float((1 + area * d0_per_mm2 / self.alpha) ** (-self.alpha))
+
     def yield_(self, area: float) -> float:
-        return float((1 + area * self.d0_per_mm2 / self.alpha) ** (-self.alpha))
+        return self._yield(area, self.d0_per_mm2)
 
     def power_w(self, m: dict[str, Any]) -> float:
         bw = self._paths_by_kind(m)
@@ -260,17 +344,58 @@ class SiliconBook:
                 best = (n, a, c)
         return best if best is not None else (1, area, self.die_cost(area))
 
+    def _bonded_stack(self, chiplet: float, tiers: list[dict[str, Any]], bits: float) -> float:
+        """One logic die of ``chiplet`` mm² with its bonded DRAM layers, per usable stack:
+        AccelStack Eqs. 7, 8 and 13, attach yield on the whole bonded stack."""
+        wb = self.wafer_bonded
+        assert wb is not None
+        sites = min(self.dies_per_wafer(chiplet), self.bonded_sites(chiplet))
+        if sites <= 0:
+            return math.inf
+        dram = wb["wafer_yield"] * self._yield(chiplet, wb["d0_per_mm2"])
+        per_layer = wb["dram_wafer_price"] + wb["bond_wafer_price"]
+        cost = 0.0
+        for i, t in enumerate(tiers):
+            cap = float(t["capacity_bytes"])
+            share = cap / bits
+            floor = cap / (wb["max_layers"] * wb["layer_per_area"])
+            layers = self._layers(floor, t, bits)
+            per_site = (self.wafer_price * share + layers * per_layer) / sites
+            part = per_site + (wb["test_price"] if i == 0 else 0.0)
+            good = wb["bond_yield"] ** layers * self.yield_(chiplet) * dram
+            cost += part / good if good > 0 else math.inf
+        return cost / wb["attach_yield"]
+
+    def bonded_sites(self, area: float) -> float:
+        """Whole bonded-stack sites per wafer for a die of ``area`` mm²: the die plus the scribe
+        lane, in the usable wafer diameter less the bonding edge loss."""
+        pitch = math.sqrt(area) + self.bonded_scribe_mm
+        d = self.wafer_diameter_mm - 2 * self.bonded_edge_loss_mm
+        return max(math.floor(math.pi * (d / 2) ** 2 / pitch**2
+                              - math.pi * d / (math.sqrt(2) * pitch)), 0)  # fmt: skip
+
     def breakdown(self, m: dict[str, Any]) -> dict[str, float]:
         """Cost per device by part, plus area (mm²), chiplets, yield, dies per wafer and power
         (W)."""
         parts = self.area_mm2(m)
         logic = sum(parts.values())
-        n, chiplet, die = self.split(logic)
+        bonded = self._bonded_tiers(m)
+        if bonded:
+            n, chiplet, die = self._bonded_split(logic, bonded, self._bonded_bits(bonded))
+        else:
+            n, chiplet, die = self.split(logic)
         area = n * chiplet  # silicon, including any die-to-die overhead
         dpw = self.dies_per_wafer(chiplet)
         y = self.yield_(chiplet)
         memory = sum(self.memory_price_per_byte[t["kind"]] * float(t["capacity_bytes"])
-                     for t in self._tiers(m) if t["kind"] in OFF_DIE)  # fmt: skip
+                     for t in self._tiers(m)
+                     if t["kind"] in OFF_DIE
+                     and not (t["kind"] == "stacked_dram" and self.wafer_bonded is not None)
+                     )  # fmt: skip
+        if bonded:
+            bare = n * self.die_cost(chiplet) + (n * self.chiplet_assembly if n > 1 else 0.0)
+            memory += max(die - bare, 0.0)
+            die = bare
         package = self.package_fixed + self.package_per_mm2 * area
         power = self.power_w(m)
         energy = power * self.energy_price_per_j
@@ -386,6 +511,57 @@ def _chiplets(ch: dict[str, Any], w: str) -> dict[str, Any]:
     }
 
 
+def _wafer_bonded(wb: dict[str, Any], w: str) -> dict[str, Any]:
+    """The bonded DRAM layer: its components and yields, its capacity and its site geometry."""
+    _keys(
+        wb,
+        {
+            "dram_wafer_price",
+            "bond_wafer_price",
+            "bond_yield",
+            "dram_wafer_yield",
+            "defect_density_per_cm2",
+            "attach_yield",
+            "layer_per_area",
+            "max_layers",
+            "test_price",
+            "scribe_mm",
+            "edge_loss_mm",
+        },
+        f"{w}: wafer_bonded",
+    )
+    if "layer_per_area" not in wb:
+        raise ValueError(f"{w}: wafer_bonded: missing 'layer_per_area'")
+    if "max_layers" not in wb:
+        raise ValueError(f"{w}: wafer_bonded: missing 'max_layers'")
+    max_layers = _figure(wb["max_layers"], "value", f"{w}: wafer_bonded.max_layers", positive=True)
+    if not max_layers.is_integer():
+        raise ValueError(f"{w}: wafer_bonded.max_layers must be an integer")
+    y = _figure(wb["dram_wafer_yield"], "value", f"{w}: wafer_bonded.dram_wafer_yield",
+                positive=True) if "dram_wafer_yield" in wb else 1.0  # fmt: skip
+    return {
+        "wafer_yield": y,
+        "dram_wafer_price": _figure(wb["dram_wafer_price"], "value",
+                                    f"{w}: wafer_bonded.dram_wafer_price", positive=True),
+        "bond_wafer_price": _figure(wb["bond_wafer_price"], "value",
+                                    f"{w}: wafer_bonded.bond_wafer_price", positive=True),
+        "bond_yield": _figure(wb["bond_yield"], "value", f"{w}: wafer_bonded.bond_yield",
+                              positive=True),
+        "attach_yield": _figure(wb["attach_yield"], "value", f"{w}: wafer_bonded.attach_yield",
+                                positive=True),
+        "d0_per_mm2": _figure(wb["defect_density_per_cm2"], "value",
+                              f"{w}: wafer_bonded.defect_density_per_cm2") / 100.0,
+        "test_price": _figure(wb["test_price"], "value", f"{w}: wafer_bonded.test_price"),
+        "layer_per_area": _cap(wb["layer_per_area"], f"{w}: wafer_bonded.layer_per_area")
+        if "layer_per_area" in wb else None,
+        "max_layers": max_layers,
+        "scribe_mm": _figure(wb["scribe_mm"], "value", f"{w}: wafer_bonded.scribe_mm")
+        if "scribe_mm" in wb else 0.0,
+        "edge_loss_mm": _figure(wb["edge_loss_mm"], "value", f"{w}: wafer_bonded.edge_loss_mm")
+        if "edge_loss_mm" in wb else 0.0,
+    }  # fmt: skip
+
+
 def load_silicon(path: str | Path) -> SiliconBook:
     """Read a ``silicon-v1`` file strictly: unknown keys refused, a source on every figure."""
     text = Path(path).read_text(encoding="utf-8")
@@ -394,15 +570,20 @@ def load_silicon(path: str | Path) -> SiliconBook:
     if not isinstance(raw, dict) or raw.get("schema") != "silicon-v1":
         raise ValueError(f"{w}: not a silicon-v1 file")
     _keys(raw, _TOP, w)
-    for k in ("currency", "wafer", "area", "memory", "packaging", "power"):
+    for k in ("currency", "wafer", "area", "packaging", "power"):
         if k not in raw:
             raise ValueError(f"{w}: missing {k!r}")
+    if "memory" not in raw and "wafer_bonded" not in raw:
+        raise ValueError(f"{w}: missing 'memory'")
     area = _area(raw["area"], w)
     memory = {}
-    for kind, d in raw["memory"].items():
+    for kind, d in raw.get("memory", {}).items():
         if kind not in OFF_DIE:
             raise ValueError(f"{w}: memory.{kind}: not an off-die memory kind {OFF_DIE}")
         memory[kind] = _rate(d, "price", "bytes", f"{w}: memory.{kind}")
+    wb = _wafer_bonded(raw["wafer_bonded"], w) if "wafer_bonded" in raw else None
+    if wb is not None and "stacked_dram" in memory:
+        raise ValueError(f"{w}: give memory.stacked_dram or wafer_bonded, not both")
     pk = raw["packaging"]
     _keys(pk, {"per_device", "per_mm2"}, f"{w}: packaging")
     return SiliconBook(
@@ -414,4 +595,8 @@ def load_silicon(path: str | Path) -> SiliconBook:
         **_power(raw["power"], area["compute_format"], w),
         energy_price_per_j=_energy(raw["energy"], w) if "energy" in raw else 0.0,
         **(_chiplets(raw["chiplets"], w) if "chiplets" in raw else {}),
+        wafer_diameter_mm=float(raw["wafer"]["diameter_mm"]),
+        wafer_bonded=wb,
+        bonded_scribe_mm=0.0 if wb is None else float(wb["scribe_mm"]),
+        bonded_edge_loss_mm=0.0 if wb is None else float(wb["edge_loss_mm"]),
     )  # fmt: skip
