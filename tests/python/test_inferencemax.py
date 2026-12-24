@@ -153,3 +153,44 @@ def test_mi325x_r1_requires_evidence_for_kv_format() -> None:
     vllm = fetcher.select(R1, [dict(row, framework="vllm")])
     assert len(vllm) == 3
     assert {p["kv_format"] for p in vllm} == {"bf16"}
+
+
+@pytest.mark.parametrize("run", ["22411520603/attempts/2", "26696226421/attempts/1"])
+def test_b200_vllm_gpt_oss_logged_fp8_kv(run: str) -> None:
+    row = _row(
+        model="gptoss120b",
+        hardware="b200",
+        framework="vllm",
+        precision="fp4",
+        decode_tp=1,
+        decode_ep=1,
+        num_decode_gpu=1,
+        run_url=fetcher.RUN + run,
+    )
+    points = fetcher.select("gpt-oss-120b", [row])
+    assert len(points) == 3
+    assert {
+        (p["machine"], p["weight_format"], p["expert_format"], p["kv_format"]) for p in points
+    } == {("b200x8-nvlink", "bf16", "mxfp4", "fp8")}
+
+
+def test_b200_vllm_gpt_oss_kv_requires_launch_evidence() -> None:
+    row = _row(
+        model="gptoss120b",
+        hardware="b200",
+        framework="vllm",
+        precision="fp4",
+        decode_tp=1,
+        decode_ep=1,
+        num_decode_gpu=1,
+        run_url=fetcher.RUN + "26696226421/attempts/1",
+    )
+    for change in (
+        {"run_url": "https://example.org/new"},
+        {"hardware": "h200"},
+        {"framework": "sglang"},
+        {"hardware": "mi325x"},
+    ):
+        points = fetcher.select("gpt-oss-120b", [dict(row, **change)])
+        assert len(points) == 3
+        assert {p["kv_format"] for p in points} == {"bf16"}
