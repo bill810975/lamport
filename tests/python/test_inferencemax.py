@@ -194,3 +194,63 @@ def test_b200_vllm_gpt_oss_kv_requires_launch_evidence() -> None:
         points = fetcher.select("gpt-oss-120b", [dict(row, **change)])
         assert len(points) == 3
         assert {p["kv_format"] for p in points} == {"bf16"}
+
+
+@pytest.mark.parametrize(
+    ("name", "model", "hardware", "precision", "run", "weights", "experts", "kv"),
+    [
+        ("Llama-3.3-70B-Instruct-FP8", "llama70b", "b200", "fp8",
+         "18924448230/attempts/2", "fp8", "", "fp8"),
+        ("Llama-3.3-70B-Instruct-FP8", "llama70b", "b200", "fp4",
+         "18924448230/attempts/2", "nvfp4", "", "fp8"),
+        ("gpt-oss-120b", "gptoss120b", "b200", "fp4",
+         "26016885799/attempts/1", "bf16", "mxfp4", "fp8"),
+        ("gpt-oss-120b", "gptoss120b", "h200", "fp4",
+         "26016892349/attempts/3", "bf16", "mxfp4", "bf16"),
+    ],
+)  # fmt: skip
+def test_trtllm_verified_launch_formats(
+    name: str,
+    model: str,
+    hardware: str,
+    precision: str,
+    run: str,
+    weights: str,
+    experts: str,
+    kv: str,
+) -> None:
+    row = _row(
+        framework="trt",
+        model=model,
+        hardware=hardware,
+        precision=precision,
+        run_url=fetcher.RUN + run,
+    )
+    points = fetcher.select(name, [row])
+    assert len(points) == 3
+    assert {p["engine"] for p in points} == {"trtllm"}
+    assert {(p["weight_format"], p.get("expert_format", ""), p["kv_format"]) for p in points} == {
+        (weights, experts, kv)
+    }
+    assert all(p["notes"].endswith("/reproduce?id=1") for p in points)
+    assert fetcher.select(name, [dict(row, run_url="https://example.org/new")]) == []
+
+
+def test_trtllm_requires_two_models(tmp_path: Path) -> None:
+    row = _row(
+        framework="trt",
+        model="llama70b",
+        hardware="b200",
+        precision="fp8",
+        run_url=fetcher.RUN + "18924448230/attempts/2",
+    )
+    corpus = tmp_path / "trtllm.yaml"
+    corpus.write_text(
+        json.dumps({"points": fetcher.select("Llama-3.3-70B-Instruct-FP8", [row])}),
+        encoding="utf-8",
+    )
+    loaded = public.load_corpus(corpus)
+    with patch.object(public, "write_calibration") as write:
+        with pytest.raises(ValueError, match="two TensorRT-LLM models"):
+            evaluate.evaluate("b200x8-nvlink", loaded, [], "trtllm")
+        write.assert_not_called()

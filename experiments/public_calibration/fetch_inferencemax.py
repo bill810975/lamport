@@ -16,7 +16,8 @@ Metrics: mean TPOT (decode fit), median TTFT (prefill fit) and output throughput
 (validation only, ``serving.py``), one point each per run.
 
 Every model uses the same 2026-12-17 API snapshot for serving, transfer and SGLang calibration.
-For MI325X and MI355X SGLang, retain only launches with verified checkpoint and KV formats.
+For MI325X and MI355X SGLang and for TensorRT-LLM, retain only launches with verified checkpoint
+and KV formats.
 """
 
 from __future__ import annotations
@@ -79,6 +80,22 @@ B200_VLLM_GPT_OSS_FP8_KV = {
     RUN + "22411520603/attempts/2",  # id 95631, vllm-openai:v0.15.1
     RUN + "26696226421/attempts/1",  # id 417466, vllm-openai:v0.22.0
 }
+# Verified against the InferenceX launcher at each run's head commit (see README.md). The API's
+# precision field describes the checkpoint, not the KV cache. Do not extrapolate to new runs.
+TRTLLM = {  # (producing run/attempt, precision) -> (record model, weights, experts, KV)
+    (RUN + "18924448230/attempts/2", "fp8"): ("llama70b", "fp8", "", "fp8"),
+    (RUN + "18924448230/attempts/2", "fp4"): ("llama70b", "nvfp4", "", "fp8"),
+    (RUN + "18924487526/attempts/3", "fp8"): ("llama70b", "fp8", "", "fp8"),
+    (RUN + "18924487526/attempts/3", "fp4"): ("llama70b", "nvfp4", "", "fp8"),
+    (RUN + "18924543242/attempts/2", "fp8"): ("llama70b", "fp8", "", "fp8"),
+    (RUN + "18924543242/attempts/2", "fp4"): ("llama70b", "nvfp4", "", "fp8"),
+    (RUN + "21484110885/attempts/1", "fp8"): ("dsr1", "fp8", "", "fp8"),
+    (RUN + "26016874169/attempts/1", "fp8"): ("dsr1", "fp8", "", "fp8"),
+    (RUN + "21732268348/attempts/1", "fp4"): ("gptoss120b", "bf16", "mxfp4", "fp8"),
+    (RUN + "26016885799/attempts/1", "fp4"): ("gptoss120b", "bf16", "mxfp4", "fp8"),
+    (RUN + "20216754736/attempts/2", "fp4"): ("gptoss120b", "bf16", "mxfp4", "bf16"),
+    (RUN + "26016892349/attempts/3", "fp4"): ("gptoss120b", "bf16", "mxfp4", "bf16"),
+}
 
 
 def fetch(name: str) -> list[dict[str, Any]]:
@@ -118,6 +135,10 @@ def select(name: str, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 continue
             if int(r["decode_ep"]) != 1 or r.get("decode_dp_attention") is not False:
                 continue
+        if engine == "trtllm":
+            launch = TRTLLM.get((r["run_url"], r["precision"]))
+            if launch is None or launch[0] != record_model:
+                continue
         if r["spec_method"] != "none" or r["disagg"] or r["is_multinode"]:
             continue
         if r.get("benchmark_type") != "single_turn" or r.get("offload_mode") != "off":
@@ -143,9 +164,17 @@ def select(name: str, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             f"{r['isl']}/{r['osl']} drawn in [0.8x, 1x]"
         )
         launches = VERIFIED_SGLANG.get(machine) if engine == "sglang" else None
+        trtllm = TRTLLM.get((r["run_url"], r["precision"])) if engine == "trtllm" else None
         if launches is not None:
             _, weights, kv = launches[r["run_url"]]
             fmt = {"weight_format": weights, "kv_format": kv}
+            # Keep source.url at run granularity for leave-one-source-out.
+            notes += f"; https://inferencex.semianalysis.com/api/v1/reproduce?id={r['id']}"
+        elif trtllm is not None:
+            _, weights, expert, kv = trtllm
+            fmt = {"weight_format": weights, "kv_format": kv}
+            if expert:
+                fmt["expert_format"] = expert
             # Keep source.url at run granularity for leave-one-source-out.
             notes += f"; https://inferencex.semianalysis.com/api/v1/reproduce?id={r['id']}"
         else:

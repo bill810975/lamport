@@ -1,0 +1,38 @@
+# Public calibration (lamport calibrate public): fitted to published measurements,
+# not to this deployment. See docs/design/public-calibration.md.
+{
+  "schema": "calib-v1",
+  "machine": "h200x8-nvlink",
+  "data_sha256": "324497e35570d9151e0a8d35e4e4d2c0dc847b15dd7469a810ba3694cfbabd5d",
+  "environment": "public calibration: trtllm (nvcr.io/nvidia/tensorrt-llm/release:1.3.0rc14, nvcr.io/nvidia/tensorrt-llm/release:gpt-oss-dev); 84 points from 5 sources",
+  "tier_read_bytes_per_s": {
+    "hbm": {
+      "value": 4039555656728.616,
+      "lo": 3564240204334.345,
+      "hi": 4578257628081.41,
+      "n": 84
+    }
+  },
+  "efficiency": {},
+  "c0_s": {
+    "value": 0.003969411596583769,
+    "lo": 0.0023540187179461143,
+    "hi": 0.006693331834183989,
+    "n": 84
+  },
+  "c1_s": {
+    "value": 5e-06,
+    "lo": 5e-06,
+    "hi": 5e-06,
+    "n": 0
+  },
+  "alpha_s": {
+    "nvlink": {
+      "value": 1.8820432852236027e-06,
+      "lo": 1.4892817040560582e-08,
+      "hi": 0.00023783861158089688,
+      "n": 84
+    }
+  },
+  "beta_bytes_per_s": {}
+}

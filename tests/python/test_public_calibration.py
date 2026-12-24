@@ -466,6 +466,21 @@ def test_sglang_corpus_and_calibrations() -> None:
         public.resolve("public:sglang", "a100x8-nvlink")
 
 
+def test_trtllm_calibrations() -> None:
+    for mach in ("b200x8-nvlink", "h200x8-nvlink"):
+        r = public.resolve("public:trtllm", mach)
+        assert r.path.name == f"{mach}.trtllm.calib.yaml" and r.engine == "trtllm"
+        assert r.accuracy is not None
+        assert r.accuracy["held_out_run"] < r.accuracy["uncalibrated"]
+        assert r.accuracy["held_out_model"] < r.accuracy["uncalibrated"]
+        text = r.describe()
+        assert f"public calibration for {mach} (trtllm):" in text
+        assert "held-out benchmark runs" in text and "on a held-out model" in text
+
+    with pytest.raises(ValueError, match="no public calibration for h100x8-nvlink on trtllm"):
+        public.resolve("public:trtllm", "h100x8-nvlink")
+
+
 def test_cli_plan_with_sglang_public_calibration(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:

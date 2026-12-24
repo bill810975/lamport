@@ -16,7 +16,7 @@ request lengths and serving overhead. The existing shipped calibration stays fix
 so only the **additional** fit is held out. Each fold discards its temporary fits.
 This command never writes the high-load replay or calls its scorer.
 
-On the 2026-12-17 snapshot (file SHA-256 `e296636cd2171584c300657095823d318ff25d063f8d5219a6d891199730d8e1`),
+On the 2026-12-17 snapshot (file SHA-256 `70cd74b5a51c7e0f873ee273ce28112b97c4276fead623f7eee4f864abd39f07`),
 four of twelve sweeps had a usable fit from another sweep. Values are the median of
 absolute relative errors over the **profiled rows** of each held-out run.
 
@@ -206,7 +206,7 @@ about transfer to other architectures, especially for TTFT.
 
 Regenerate the 2026-12-17 file even if you have the earlier 3,552-point download.
 The file SHA-256 is now
-`e296636cd2171584c300657095823d318ff25d063f8d5219a6d891199730d8e1`. Point counts and
+`70cd74b5a51c7e0f873ee273ce28112b97c4276fead623f7eee4f864abd39f07`. Point counts and
 keys are unchanged; the 168 B200 vLLM gpt-oss-120b rows now record
 `kv_format: fp8` instead of `bf16`.
 
@@ -234,3 +234,63 @@ python experiments/public_calibration/fetch_inferencemax.py
 python experiments/public_calibration/evaluate.py
 python experiments/hackathon/score.py transfer
 ```
+
+## TensorRT-LLM
+
+Reproduce the 8× B200 or 8× H200 TensorRT-LLM decode fit without writing any other
+calibration.
+
+```sh
+python experiments/public_calibration/fetch_inferencemax.py
+lamport calibrate public calibrations/public/corpus/inferencemax.yaml \
+  --machine b200x8-nvlink --engine trtllm --held-out -o b200-trtllm-check.yaml
+lamport calibrate public calibrations/public/corpus/inferencemax.yaml \
+  --machine h200x8-nvlink --engine trtllm --held-out -o h200-trtllm-check.yaml
+```
+
+For the model folds and the TTFT gate, `python experiments/public_calibration/evaluate.py`
+refits **all** machines and writes `results/public_calibration/summary_trtllm.json`.
+The fetcher applies the same single-node, aggregated, non-speculative filters as the rest
+of the InferenceMAX corpus: TP ≤ 8, one node, decode EP = 1 and no DP attention, no
+speculative decoding or MTP, single-turn without offload, and only checkpoints, machines
+and formats Lamport ships. It keeps 291 TPOT rows (plus 291 TTFT and 291 throughput rows,
+873 points) from 9 Actions runs: 204 TPOT rows on 8× B200 and 87 on 8× H200. Three points
+per machine cannot fit Lamport's memory reserve and are left out of every fit and score;
+the fitted tables use 201 and 84 points. Qwen3.5-397B-A17B TensorRT-LLM rows are excluded
+because that model is included only for the verified MI325X and MI355X SGLang launches.
+DeepSeek-R1 FP4 rows are excluded because the checkpoint differs by vendor, and MTP rows
+because speculative decoding is excluded.
+
+The API's `precision` field describes the checkpoint, not the KV cache. Each selected run
+was checked against the InferenceX launcher at the run's head commit. `kv_cache_config`
+sets `dtype: fp8` for Llama-3.3-70B (FP8 and NVFP4 weights), DeepSeek-R1-0528 (FP8) and
+the B200 gpt-oss-120b runs. The H200 gpt-oss-120b runs leave `dtype: auto`, which follows
+the checkpoint's BF16 dtype in
+[TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM/blob/93cb6518b6d6dbd6095748189e626db731f44545/tensorrt_llm/llmapi/llm_args.py#L2492).
+The three 2025-10-29 Llama sweeps carry an empty `image` tag in the API; the
+[workflow](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/.github/workflows/70b-tmpl.yml)
+at that commit names `nvcr.io/nvidia/tensorrt-llm/release:1.1.0rc2.post2`. Each row below
+is one producing run; the TPOT points count both precisions where a Llama run has both FP8
+and NVFP4 rows. Each selected raw measurement contributes one TTFT, one TPOT and one
+throughput corpus point, and each point's notes link to its `/api/v1/reproduce?id=` record.
+
+| Machine | Date | Model / formats | TP | Nominal ISL/OSL | TPOT points | Source run | Launcher at run commit |
+|---|---|---|---|---:|---|---:|---|---|
+| 8× B200 | 2025-10-29 | Llama-3.3-70B, FP8/NVFP4 weights, FP8 KV | 1, 2, 4, 8 | 1k/1k | 48 | [18924448230/attempts/2](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/18924448230/attempts/2) | [fp8](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/benchmarks/70b_fp8_b200_trt_slurm.sh), [fp4](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/benchmarks/70b_fp4_b200_trt_slurm.sh) |
+| 8× B200 | 2025-10-29 | Llama-3.3-70B, FP8/NVFP4 weights, FP8 KV | 1, 2, 4, 8 | 8k/1k | 48 | [18924487526/attempts/3](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/18924487526/attempts/3) | [fp8](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/benchmarks/70b_fp8_b200_trt_slurm.sh), [fp4](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/benchmarks/70b_fp4_b200_trt_slurm.sh) |
+| 8× B200 | 2025-10-29 | Llama-3.3-70B, FP8/NVFP4 weights, FP8 KV | 1, 2, 4, 8 | 1k/8k | 48 | [18924543242/attempts/2](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/18924543242/attempts/2) | [fp8](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/benchmarks/70b_fp8_b200_trt_slurm.sh), [fp4](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/benchmarks/70b_fp4_b200_trt_slurm.sh) |
+| 8× B200 | 2026-01-29 | DeepSeek-R1-0528, FP8 weights, FP8 KV | 8 | 1k/8k | 6 | [21484110885/attempts/1](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/21484110885/attempts/1) | [dsr1](https://github.com/SemiAnalysisAI/InferenceX/blob/ec7bafaae743babbb160a1c7ee9c2a82feaf3f5f/benchmarks/dsr1_fp8_b200_trt.sh) |
+| 8× B200 | 2026-02-05 | gpt-oss-120b, BF16/MXFP4 experts, FP8 KV | 1, 2, 4, 8 | 1k/8k | 11 | [21732268348/attempts/1](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/21732268348/attempts/1) | [gpt-oss](https://github.com/SemiAnalysisAI/InferenceX/blob/d7dbd045b23447f2fef1fb3fe44d392c33e32679/benchmarks/gptoss_fp4_b200_trt.sh) |
+| 8× B200 | 2026-05-18 | DeepSeek-R1-0528, FP8 weights, FP8 KV | 4, 8 | 1k/1k, 8k/1k | 14 | [26016874169/attempts/1](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/26016874169/attempts/1) | [dsr1](https://github.com/SemiAnalysisAI/InferenceX/blob/fff5373898769a8243fe7100689b41df802d9f40/benchmarks/single_node/dsr1_fp8_b200_trt.sh) |
+| 8× B200 | 2026-05-18 | gpt-oss-120b, BF16/MXFP4 experts, FP8 KV | 1, 2, 4, 8 | 1k/1k, 8k/1k | 29 | [26016885799/attempts/1](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/26016885799/attempts/1) | [gpt-oss](https://github.com/SemiAnalysisAI/InferenceX/blob/2baba8e27be8529b4453afc953f9859ec092c73d/benchmarks/single_node/gptoss_fp4_b200_trt.sh) |
+| 8× H200 | 2025-10-29 | Llama-3.3-70B, FP8 weights, FP8 KV | 1, 2, 4, 8 | 1k/1k | 24 | [18924448230/attempts/2](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/18924448230/attempts/2) | [70b](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/benchmarks/70b_fp8_h200_trt_slurm.sh) |
+| 8× H200 | 2025-10-29 | Llama-3.3-70B, FP8 weights, FP8 KV | 1, 2, 4, 8 | 8k/1k | 24 | [18924487526/attempts/3](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/18924487526/attempts/3) | [70b](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/benchmarks/70b_fp8_h200_trt_slurm.sh) |
+| 8× H200 | 2025-10-29 | Llama-3.3-70B, FP8 weights, FP8 KV | 1, 2, 4, 8 | 1k/8k | 24 | [18924543242/attempts/2](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/18924543242/attempts/2) | [70b](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/benchmarks/70b_fp8_h200_trt_slurm.sh) |
+| 8× H200 | 2025-12-15 | gpt-oss-120b, BF16/MXFP4 experts, BF16 KV | 1 | 1k/8k | 5 | [20216754736/attempts/2](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/20216754736/attempts/2) | [gpt-oss](https://github.com/SemiAnalysisAI/InferenceX/blob/0291997555a6d6f7aa58dbf19f56077162aca21a/benchmarks/gptoss_fp4_h200_trt_slurm.sh) |
+| 8× H200 | 2026-05-18 | gpt-oss-120b, BF16/MXFP4 experts, BF16 KV | 1 | 1k/1k, 8k/1k | 10 | [26016892349/attempts/3](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/26016892349/attempts/3) | [gpt-oss](https://github.com/SemiAnalysisAI/InferenceX/blob/9ed26889abf1948b4ef74263d6033c9c36049cc7/benchmarks/single_node/gptoss_fp4_h200_trt.sh) |
+
+By machine and model: 8× B200 has 144 Llama-3.3-70B, 40 gpt-oss-120b and 20 DeepSeek-R1
+TPOT rows; 8× H200 has 72 Llama-3.3-70B and 15 gpt-oss-120b TPOT rows. Both machines fit
+at least two models over at least five independent runs, and both clear the held-out run
+and held-out model tests, so both calibrations ship. They are third-party single-node
+measurements; no chart interpolation or local GPU runs.
