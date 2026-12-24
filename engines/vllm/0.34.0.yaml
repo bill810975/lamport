@@ -32,6 +32,12 @@ rules:
     check: "heads.q == 0 || heads.q % group == 0"
     source: {file: vllm/config/model.py, symbol: ModelConfig.verify_with_parallel_config,
              cond: "total_num_attention_heads % tensor_parallel_size != 0"}
+  - id: o_groups
+    on: {primitive: column}
+    group: attn
+    check: "heads.groups == 0 || heads.groups % group == 0"
+    source: {file: vllm/models/deepseek_v4/common/grouped_wo_a.py,
+             symbol: DeepseekV4GroupedWoA.__init__, cond: "divide(n_groups, self.tp_size)"}
   - id: kv_heads
     on: {primitive: qkv}
     group: attn
@@ -117,6 +123,11 @@ rules:
              symbol: validate_fp8_block_shape, cond: "output_size_per_partition % block_n != 0"}
 
 architectures:
+  # DeepseekV4MLP pads block-FP8 shared experts to whole 128-blocks per TP rank
+  # (vllm/models/deepseek_v4/nvidia/model.py:147-155, 1080, load_weights), so the shared
+  # intermediate never fails fp8_row/fp8_column; its wq_b/wo_a/wo_b widths are 128-multiples
+  # whenever their whole-unit head/group rules hold (head_dim 512, o_lora_rank 1024).
+  DeepseekV4ForCausalLM: {skip: [fp8_row, fp8_column]}
   # Gemma 4's vision tower is HF AutoModel, replicated on every rank (gemma4_mm.py).
   Gemma4ForConditionalGeneration: {skip: [vision_heads, vision_mlp]}
   Gemma4UnifiedForConditionalGeneration: {skip: [vision_heads, vision_mlp]}

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use lamport_core::model::{AttnMode, LayerRole, ModelSpec, TensorClass};
+use lamport_core::model::{AttnMode, Ffn, LayerRole, ModelSpec, TensorClass};
 
 fn config(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1128,6 +1128,8 @@ fn kimi_linear_matches_checkpoint_bytes() {
                 qk_nope_head_dim: 128,
                 qk_rope_head_dim: 64,
                 v_head_dim: 128,
+                out_lora: None,
+                compressor: None,
                 indexer: None,
             } => mla += n,
             other => panic!("unexpected attention {other:?}"),
@@ -1223,4 +1225,212 @@ fn kimi_linear_options_and_rejections() {
         ))
         .contains("listed twice")
     );
+}
+
+/// DeepSeek-V4 (`deepseek_v4`, Flash and Pro): count every checkpoint parameter class from the
+/// revision's safetensors headers (logical FP4 elements; weight parameters only, with the
+/// storage scales and the MTP layer's shared embedding/LM head reconciled separately), the
+/// compressed CSA/HCA cache widths and the token-id hash routing of the first `num_hash_layers`.
+#[test]
+#[allow(clippy::too_many_lines)] // a table of checkpoint cases
+fn deepseek_v4_matches_checkpoint_elements() {
+    struct Case {
+        name: &'static str,
+        main: u64,
+        mtp: u64,
+        main_scales: u64,
+        mtp_scales: u64,
+        total_logical: u64,
+        mhc_main: u64,
+        kv_per_token: u64,
+        csa: u32,
+        hca: u32,
+        window_only: u32,
+        experts: u32,
+        hidden: u32,
+        heads: u32,
+        o_groups: u32,
+        router: u64,
+        hash_table: u64,
+        norm: u64,
+        attn_qkv: u64,
+        attn_out: u64,
+        expert: u64,
+        shared: u64,
+    }
+    let cases = [
+        Case {
+            name: "deepseek-v4-flash",
+            main: 284_334_567_511,
+            mtp: 6_610_048_891,
+            main_scales: 8_657_400_960,
+            mtp_scales: 201_336_704,
+            total_logical: 299_803_354_066,
+            mhc_main: 33_884_439,
+            kv_per_token: 4_464,
+            csa: 21,
+            hca: 20,
+            window_only: 2,
+            experts: 256,
+            hidden: 4096,
+            heads: 64,
+            o_groups: 8,
+            router: 45_099_008,
+            hash_table: 2_327_040,
+            norm: 1_867_072,
+            attn_qkv: 2_199_126_016,
+            attn_out: 2_885_681_152,
+            expert: 277_025_390_592,
+            shared: 1_082_130_432,
+        },
+        Case {
+            name: "deepseek-v4-pro",
+            main: 1_572_999_528_803,
+            mtp: 25_840_145_979,
+            main_scales: 48_357_516_352,
+            mtp_scales: 792_752_064,
+            total_logical: 1_647_989_943_198,
+            mhc_main: 84_069_603,
+            kv_per_token: 4_924,
+            csa: 30,
+            hca: 31,
+            window_only: 0,
+            experts: 384,
+            hidden: 7168,
+            heads: 128,
+            o_groups: 16,
+            router: 167_925_504,
+            hash_table: 2_327_040,
+            norm: 3_234_688,
+            attn_qkv: 8_205_238_272,
+            attn_out: 11_257_511_936,
+            expert: 1_547_396_186_112,
+            shared: 4_029_677_568,
+        },
+    ];
+    for c in cases {
+        let m = spec(c.name);
+        let s = m.summary();
+        assert!(!m.tied_embeddings, "{}", c.name);
+        assert_eq!(s.total_params, c.main, "{}", c.name);
+        assert_eq!(s.mtp_params, c.mtp, "{}", c.name);
+        // Reconcile with the pinned revision's safetensors headers (param_audit.md): every
+        // logical tensor element is a weight parameter plus a storage `.scale` tensor.
+        assert_eq!(
+            s.total_params + s.mtp_params + c.main_scales + c.mtp_scales,
+            c.total_logical,
+            "{}",
+            c.name
+        );
+        assert_eq!(s.kv_elements_per_token, c.kv_per_token, "{}", c.name);
+        let count = |k: TensorClass| *s.params_by_class.get(&k).unwrap_or(&0);
+        assert_eq!(count(TensorClass::Embedding), u64::from(129_280 * c.hidden));
+        assert_eq!(count(TensorClass::LmHead), u64::from(129_280 * c.hidden));
+        assert_eq!(count(TensorClass::AttnQkv), c.attn_qkv, "{}", c.name);
+        assert_eq!(count(TensorClass::AttnOut), c.attn_out, "{}", c.name);
+        assert_eq!(count(TensorClass::Expert), c.expert, "{}", c.name);
+        assert_eq!(count(TensorClass::SharedExpert), c.shared, "{}", c.name);
+        assert_eq!(count(TensorClass::Router), c.router, "{}", c.name);
+        assert_eq!(count(TensorClass::HashTable), c.hash_table, "{}", c.name);
+        assert_eq!(count(TensorClass::Norm), c.norm, "{}", c.name);
+        assert_eq!(
+            s.total_params,
+            s.params_by_class.values().sum::<u64>() + c.mhc_main,
+            "{}: mHC head + block vectors",
+            c.name
+        );
+        let (mut csa, mut hca, mut window_only, mut hash) = (0u32, 0u32, 0u32, 0u32);
+        for g in m.groups.iter().filter(|g| g.role == LayerRole::Decoder) {
+            for i in g.start..g.end {
+                match g.compressed {
+                    Some(comp) if comp.ratio == 4 => {
+                        csa += 1;
+                        assert!(comp.overlap);
+                        assert_eq!(comp.width, 512);
+                        assert_eq!(comp.index_width, 128);
+                    }
+                    Some(comp) if comp.ratio == 128 => {
+                        hca += 1;
+                        assert!(!comp.overlap);
+                        assert_eq!(comp.width, 512);
+                        assert_eq!(comp.index_width, 0);
+                    }
+                    None => window_only += 1,
+                    Some(_) => panic!("{}: unexpected compress ratio", c.name),
+                }
+                if let Ffn::Moe {
+                    experts,
+                    top_k,
+                    router_bias,
+                    hash_table,
+                    ..
+                } = g.ffn
+                {
+                    assert_eq!(experts, c.experts, "{}", c.name);
+                    assert_eq!(top_k, 6);
+                    if i < 3 {
+                        hash += 1;
+                        assert!(
+                            !router_bias,
+                            "{} layer {i}: hash layers have no bias",
+                            c.name
+                        );
+                        assert_eq!(hash_table, Some(129_280 * 6), "{} layer {i}", c.name);
+                    } else {
+                        assert!(router_bias, "{} layer {i}: score router bias", c.name);
+                        assert_eq!(hash_table, None, "{} layer {i}", c.name);
+                    }
+                } else {
+                    panic!("{} layer {i}: not MoE", c.name);
+                }
+            }
+        }
+        assert_eq!(
+            (csa, hca, window_only, hash),
+            (c.csa, c.hca, c.window_only, 3),
+            "{}",
+            c.name
+        );
+        let decoder_layers: u32 = m
+            .groups
+            .iter()
+            .filter(|g| g.role == LayerRole::Decoder)
+            .map(|g| g.end - g.start)
+            .sum();
+        assert_eq!(decoder_layers, c.csa + c.hca + c.window_only, "{}", c.name);
+        let mtp: Vec<_> = m
+            .groups
+            .iter()
+            .filter(|g| g.role == LayerRole::Mtp)
+            .collect();
+        assert_eq!(mtp.len(), 1, "{}", c.name);
+        assert_eq!(mtp[0].compressed, None, "{}", c.name);
+        assert!(matches!(
+            mtp[0].ffn,
+            Ffn::Moe {
+                router_bias: true,
+                hash_table: None,
+                ..
+            }
+        ));
+        assert_eq!(m.hidden, c.hidden);
+        let _ = (c.heads, c.o_groups);
+    }
+}
+
+/// The pinned DeepSeek-V4 configs are the exact Hugging Face `config.json` bytes at their
+/// README revisions, and the loader refuses an inconsistent compress-ratio list.
+#[test]
+fn deepseek_v4_config_parse_and_rejections() {
+    for name in ["deepseek-v4-flash", "deepseek-v4-pro"] {
+        let m = spec(name);
+        assert_eq!(m.name, name);
+    }
+    let cfg = include_str!("../../../models/deepseek-v4-flash/config.json");
+    let bad = cfg.replace("\"compress_ratios\": [", "\"compress_ratios\": [4, ");
+    assert!(bad.contains("\"compress_ratios\": [4, "));
+    let err = ModelSpec::from_hf_config_str("bad", &bad)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("compress_ratios"), "{err}");
 }

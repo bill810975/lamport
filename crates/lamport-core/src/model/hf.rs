@@ -16,6 +16,7 @@
 //! | GQA + optional QK norm + dense prefix + MoE + MTP | `glm4_moe` |
 //! | MLA + MoE + MTP | `deepseek_v2`, `deepseek_v3`, `deepseek_v32`, `kimi_k2` (DeepseekV3ForCausalLM), `glm4_moe_lite` |
 //! | KDA linear attention (3:1) + NoPE MLA + MoE + shared expert | `kimi_linear` |
+//! | MLA + sliding window + compressed KV cache (CSA / HCA) + MoE + MTP | `deepseek_v4` |
 
 use std::path::Path;
 
@@ -23,7 +24,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::{
-    Attention, Ffn, Indexer, LayerGroup, LayerRole, ModelSource, ModelSpec, VisionEncoder,
+    Attention, CompressedCache, Compressor, Ffn, Indexer, LayerGroup, LayerRole, ModelSource,
+    ModelSpec, OutLora, VisionEncoder,
 };
 
 /// Largest config accepted, in bytes.
@@ -56,120 +58,126 @@ pub enum SpecError {
     },
 }
 
-const SUPPORTED: &str = "llama, mistral, qwen2, qwen3, gemma2, gemma3, gemma3_text, gemma4, gemma4_unified, gemma4_text, gemma4_unified_text, qwen3_moe, mixtral, llama4, llama4_text, qwen3_next, qwen3_5, qwen3_5_text, qwen3_5_moe, qwen3_5_moe_text, gpt_oss, glm4_moe, glm4_moe_lite, deepseek_v2, deepseek_v3, deepseek_v32, kimi_k2, kimi_linear, nemotron_h";
+const SUPPORTED: &str = "llama, mistral, qwen2, qwen3, gemma2, gemma3, gemma3_text, gemma4, gemma4_unified, gemma4_text, gemma4_unified_text, qwen3_moe, mixtral, llama4, llama4_text, qwen3_next, qwen3_5, qwen3_5_text, qwen3_5_moe, qwen3_5_moe_text, gpt_oss, glm4_moe, glm4_moe_lite, deepseek_v2, deepseek_v3, deepseek_v32, kimi_k2, kimi_linear, nemotron_h, deepseek_v4";
 
 /// The subset of HF config fields the adapters read.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 #[allow(missing_docs)]
-struct HfConfig {
-    model_type: Option<String>,
-    hidden_size: Option<u32>,
-    vocab_size: Option<u32>,
-    num_hidden_layers: Option<u32>,
-    num_attention_heads: Option<u32>,
-    num_key_value_heads: Option<u32>,
-    head_dim: Option<u32>,
-    intermediate_size: Option<u32>,
-    tie_word_embeddings: Option<bool>,
-    attention_bias: Option<bool>,
-    use_qk_norm: Option<bool>,
-    mlp_bias: Option<bool>,
+pub(crate) struct HfConfig {
+    pub(crate) model_type: Option<String>,
+    pub(crate) hidden_size: Option<u32>,
+    pub(crate) vocab_size: Option<u32>,
+    pub(crate) num_hidden_layers: Option<u32>,
+    pub(crate) num_attention_heads: Option<u32>,
+    pub(crate) num_key_value_heads: Option<u32>,
+    pub(crate) head_dim: Option<u32>,
+    pub(crate) intermediate_size: Option<u32>,
+    pub(crate) tie_word_embeddings: Option<bool>,
+    pub(crate) attention_bias: Option<bool>,
+    pub(crate) use_qk_norm: Option<bool>,
+    pub(crate) mlp_bias: Option<bool>,
     // MoE (Qwen / Mixtral)
-    num_experts: Option<u32>,
-    num_local_experts: Option<u32>,
-    num_experts_per_tok: Option<u32>,
-    num_experts_per_token: Option<u32>,
-    moe_intermediate_size: Option<u32>,
-    shared_expert_intermediate_size: Option<u32>,
-    decoder_sparse_step: Option<u32>,
-    mlp_only_layers: Option<Vec<u32>>,
+    pub(crate) num_experts: Option<u32>,
+    pub(crate) num_local_experts: Option<u32>,
+    pub(crate) num_experts_per_tok: Option<u32>,
+    pub(crate) num_experts_per_token: Option<u32>,
+    pub(crate) moe_intermediate_size: Option<u32>,
+    pub(crate) shared_expert_intermediate_size: Option<u32>,
+    pub(crate) decoder_sparse_step: Option<u32>,
+    pub(crate) mlp_only_layers: Option<Vec<u32>>,
     // DeepSeek
-    n_routed_experts: Option<u32>,
-    n_shared_experts: Option<u32>,
-    num_shared_experts: Option<u32>,
-    first_k_dense_replace: Option<u32>,
-    moe_layer_freq: Option<u32>,
-    q_lora_rank: Option<u32>,
-    kv_lora_rank: Option<u32>,
-    qk_nope_head_dim: Option<u32>,
-    qk_rope_head_dim: Option<u32>,
-    v_head_dim: Option<u32>,
-    mla_use_nope: Option<bool>,
-    topk_method: Option<String>,
-    num_nextn_predict_layers: Option<u32>,
+    pub(crate) n_routed_experts: Option<u32>,
+    pub(crate) n_shared_experts: Option<u32>,
+    pub(crate) num_shared_experts: Option<u32>,
+    pub(crate) first_k_dense_replace: Option<u32>,
+    pub(crate) moe_layer_freq: Option<u32>,
+    pub(crate) q_lora_rank: Option<u32>,
+    pub(crate) kv_lora_rank: Option<u32>,
+    pub(crate) qk_nope_head_dim: Option<u32>,
+    pub(crate) qk_rope_head_dim: Option<u32>,
+    pub(crate) v_head_dim: Option<u32>,
+    pub(crate) topk_method: Option<String>,
+    pub(crate) num_nextn_predict_layers: Option<u32>,
     // DeepSeek Sparse Attention (V3.2)
-    index_n_heads: Option<u32>,
-    index_head_dim: Option<u32>,
-    index_topk: Option<u32>,
+    pub(crate) index_n_heads: Option<u32>,
+    pub(crate) index_head_dim: Option<u32>,
+    pub(crate) index_topk: Option<u32>,
+    // DeepSeek-V4: compressed attention (CSA / HCA), grouped low-rank output, hash-routed layers
+    pub(crate) o_groups: Option<u32>,
+    pub(crate) o_lora_rank: Option<u32>,
+    pub(crate) compress_ratios: Option<Vec<u32>>,
+    pub(crate) num_hash_layers: Option<u32>,
+    pub(crate) hc_mult: Option<u32>,
+    pub(crate) expert_dtype: Option<String>,
     // Sliding-window attention
-    sliding_window: Option<u32>,
-    use_sliding_window: Option<bool>,
-    max_window_layers: Option<u32>,
-    layer_types: Option<Vec<String>>,
-    sliding_window_pattern: Option<u32>,
+    pub(crate) sliding_window: Option<u32>,
+    pub(crate) use_sliding_window: Option<bool>,
+    pub(crate) max_window_layers: Option<u32>,
+    pub(crate) layer_types: Option<Vec<String>>,
+    pub(crate) sliding_window_pattern: Option<u32>,
     // Llama 4
-    text_config: Option<Box<HfConfig>>,
-    attention_chunk_size: Option<u32>,
-    no_rope_layers: Option<Vec<u32>>,
-    no_rope_layer_interval: Option<u32>,
-    interleave_moe_layer_step: Option<u32>,
-    moe_layers: Option<Vec<u32>>,
-    intermediate_size_mlp: Option<u32>,
+    pub(crate) text_config: Option<Box<HfConfig>>,
+    pub(crate) attention_chunk_size: Option<u32>,
+    pub(crate) no_rope_layers: Option<Vec<u32>>,
+    pub(crate) no_rope_layer_interval: Option<u32>,
+    pub(crate) interleave_moe_layer_step: Option<u32>,
+    pub(crate) moe_layers: Option<Vec<u32>>,
+    pub(crate) intermediate_size_mlp: Option<u32>,
     // Qwen3-Next / Qwen3.5 (Gated DeltaNet)
-    full_attention_interval: Option<u32>,
-    linear_num_key_heads: Option<u32>,
-    linear_num_value_heads: Option<u32>,
-    linear_key_head_dim: Option<u32>,
-    linear_value_head_dim: Option<u32>,
-    linear_conv_kernel_dim: Option<u32>,
-    attn_output_gate: Option<bool>,
-    mtp_num_hidden_layers: Option<u32>,
+    pub(crate) full_attention_interval: Option<u32>,
+    pub(crate) linear_num_key_heads: Option<u32>,
+    pub(crate) linear_num_value_heads: Option<u32>,
+    pub(crate) linear_key_head_dim: Option<u32>,
+    pub(crate) linear_value_head_dim: Option<u32>,
+    pub(crate) linear_conv_kernel_dim: Option<u32>,
+    pub(crate) attn_output_gate: Option<bool>,
+    pub(crate) mtp_num_hidden_layers: Option<u32>,
     // Vision-language models
-    vision_config: Option<VisionConfig>,
-    mm_tokens_per_image: Option<u32>,
+    pub(crate) vision_config: Option<VisionConfig>,
+    pub(crate) mm_tokens_per_image: Option<u32>,
     // Gemma 4
-    global_head_dim: Option<u32>,
-    num_global_key_value_heads: Option<u32>,
-    attention_k_eq_v: Option<bool>,
-    enable_moe_block: Option<bool>,
-    top_k_experts: Option<u32>,
-    hidden_size_per_layer_input: Option<u32>,
-    num_kv_shared_layers: Option<u32>,
-    use_double_wide_mlp: Option<bool>,
+    pub(crate) global_head_dim: Option<u32>,
+    pub(crate) num_global_key_value_heads: Option<u32>,
+    pub(crate) attention_k_eq_v: Option<bool>,
+    pub(crate) enable_moe_block: Option<bool>,
+    pub(crate) top_k_experts: Option<u32>,
+    pub(crate) hidden_size_per_layer_input: Option<u32>,
+    pub(crate) num_kv_shared_layers: Option<u32>,
+    pub(crate) use_double_wide_mlp: Option<bool>,
     // Nemotron-H (Mamba-2 hybrid)
-    hybrid_override_pattern: Option<String>,
-    mamba_num_heads: Option<u32>,
-    mamba_head_dim: Option<u32>,
-    n_groups: Option<u32>,
-    ssm_state_size: Option<u32>,
-    conv_kernel: Option<u32>,
-    use_conv_bias: Option<bool>,
-    mamba_proj_bias: Option<bool>,
-    use_bias: Option<bool>,
-    mlp_hidden_act: Option<String>,
-    moe_shared_expert_intermediate_size: Option<u32>,
-    n_group: Option<u32>,
-    topk_group: Option<u32>,
+    pub(crate) hybrid_override_pattern: Option<String>,
+    pub(crate) mamba_num_heads: Option<u32>,
+    pub(crate) mamba_head_dim: Option<u32>,
+    pub(crate) n_groups: Option<u32>,
+    pub(crate) ssm_state_size: Option<u32>,
+    pub(crate) conv_kernel: Option<u32>,
+    pub(crate) use_conv_bias: Option<bool>,
+    pub(crate) mamba_proj_bias: Option<bool>,
+    pub(crate) use_bias: Option<bool>,
+    pub(crate) mlp_hidden_act: Option<String>,
+    pub(crate) moe_shared_expert_intermediate_size: Option<u32>,
+    pub(crate) n_group: Option<u32>,
+    pub(crate) topk_group: Option<u32>,
     // Kimi Linear (KDA + MLA hybrid)
-    linear_attn_config: Option<LinearAttnConfig>,
+    pub(crate) linear_attn_config: Option<LinearAttnConfig>,
 }
 
 /// Kimi Linear's layer schedule and KDA widths (`linear_attn_config`).
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct LinearAttnConfig {
-    kda_layers: Option<Vec<u32>>,
-    full_attn_layers: Option<Vec<u32>>,
-    head_dim: Option<u32>,
-    num_heads: Option<u32>,
-    short_conv_kernel_size: Option<u32>,
+pub(crate) struct LinearAttnConfig {
+    pub(crate) kda_layers: Option<Vec<u32>>,
+    pub(crate) full_attn_layers: Option<Vec<u32>>,
+    pub(crate) head_dim: Option<u32>,
+    pub(crate) num_heads: Option<u32>,
+    pub(crate) short_conv_kernel_size: Option<u32>,
 }
 
 /// The vision tower fields of a Gemma 3 config (`vision_config`, a SigLIP model).
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct VisionConfig {
+pub(crate) struct VisionConfig {
     model_type: Option<String>,
     hidden_size: Option<u32>,
     intermediate_size: Option<u32>,
@@ -253,6 +261,7 @@ fn group_layers(
                 chunk: None,
                 extra_norms: false,
                 single_norm: false,
+                compressed: None,
             }),
         }
     }
@@ -304,6 +313,7 @@ fn spans(c: &HfConfig, mt: &str, n: u32) -> Result<Vec<Span>, SpecError> {
     let all = |w: Option<u32>| vec![win(w); n as usize];
     Ok(match mt {
         "mistral" | "mixtral" => all(c.sliding_window.filter(|&w| w > 0)),
+        "deepseek_v4" => all(c.sliding_window),
         "qwen2" | "qwen3" | "qwen3_moe" if c.use_sliding_window == Some(true) => {
             let (w, from) = (width()?, c.max_window_layers.unwrap_or(0));
             (0..n).map(|i| win((i >= from).then_some(w))).collect()
@@ -368,6 +378,7 @@ fn with_spans(groups: Vec<LayerGroup>, w: &[Span]) -> Vec<LayerGroup> {
                         && p.single_norm == g.single_norm
                         && p.window == window
                         && p.chunk == chunk
+                        && p.compressed == g.compressed
                         && p.end == i =>
                 {
                     p.end = i + 1;
@@ -503,6 +514,7 @@ fn gemma4(c: &HfConfig, _mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool)
             expert_intermediate: req(c.moe_intermediate_size, "moe_intermediate_size")?,
             shared_intermediate: req(c.intermediate_size, "intermediate_size")?,
             router_bias: false,
+            hash_table: None,
             expert_bias: false,
             shared_gate: false,
             scaled_router: true,
@@ -592,6 +604,7 @@ fn moe_gqa(c: &HfConfig, mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool)
         expert_intermediate,
         shared_intermediate: c.shared_expert_intermediate_size.unwrap_or(0),
         router_bias: false,
+        hash_table: None,
         expert_bias: false,
         shared_gate: false,
         scaled_router: false,
@@ -627,6 +640,7 @@ fn gpt_oss(c: &HfConfig, _mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool
         expert_intermediate: req(c.intermediate_size, "intermediate_size")?,
         shared_intermediate: 0,
         router_bias: true,
+        hash_table: None,
         expert_bias: true,
         shared_gate: false,
         scaled_router: false,
@@ -657,6 +671,7 @@ fn llama4(c: &HfConfig, _mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool)
         expert_intermediate: inter,
         shared_intermediate: inter,
         router_bias: false,
+        hash_table: None,
         expert_bias: false,
         shared_gate: false,
         scaled_router: false,
@@ -726,6 +741,7 @@ fn nemotron_h_moe(c: &HfConfig) -> Result<Ffn, SpecError> {
         // `e_score_correction_bias` is a `register_buffer` here, not an `nn.Parameter`, so it is
         // not counted (the index `total_parameters` leaves it out too).
         router_bias: false,
+        hash_table: None,
         expert_bias: false,
         shared_gate: false,
         scaled_router: false,
@@ -898,6 +914,7 @@ fn qwen3_hybrid(c: &HfConfig, mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, 
             expert_intermediate: req(c.moe_intermediate_size, "moe_intermediate_size")?,
             shared_intermediate: shared,
             router_bias: false,
+            hash_table: None,
             expert_bias: false,
             shared_gate: shared > 0,
             scaled_router: false,
@@ -1014,6 +1031,8 @@ fn kimi_linear(c: &HfConfig, _mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, 
         qk_nope_head_dim: req(c.qk_nope_head_dim, "qk_nope_head_dim")?,
         qk_rope_head_dim: req(c.qk_rope_head_dim, "qk_rope_head_dim")?,
         v_head_dim: req(c.v_head_dim, "v_head_dim")?,
+        out_lora: None,
+        compressor: None,
         indexer: None,
     };
     let experts = req(c.num_experts, "num_experts")?;
@@ -1036,6 +1055,7 @@ fn kimi_linear(c: &HfConfig, _mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, 
         shared_intermediate: shared_experts * expert_intermediate,
         // `e_score_correction_bias` is an nn.Parameter (BF16) in the checkpoint.
         router_bias: true,
+        hash_table: None,
         expert_bias: false,
         shared_gate: false,
         scaled_router: false,
@@ -1077,6 +1097,7 @@ fn glm4_moe(c: &HfConfig, _mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, boo
         expert_intermediate,
         shared_intermediate: c.n_shared_experts.unwrap_or(0) * expert_intermediate,
         router_bias: true,
+        hash_table: None,
         expert_bias: false,
         shared_gate: false,
         scaled_router: false,
@@ -1115,12 +1136,15 @@ fn mla_moe(c: &HfConfig, mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool)
         qk_nope_head_dim: req(c.qk_nope_head_dim, "qk_nope_head_dim")?,
         qk_rope_head_dim: req(c.qk_rope_head_dim, "qk_rope_head_dim")?,
         v_head_dim: req(c.v_head_dim, "v_head_dim")?,
+        out_lora: None,
+        compressor: None,
         indexer: if mt == "deepseek_v32" {
             req(c.q_lora_rank, "q_lora_rank")?; // the indexer's queries come from it
             Some(Indexer {
                 heads: req(c.index_n_heads, "index_n_heads")?,
                 head_dim: req(c.index_head_dim, "index_head_dim")?,
                 topk: req(c.index_topk, "index_topk")?,
+                compressor: None,
             })
         } else {
             None
@@ -1141,6 +1165,7 @@ fn mla_moe(c: &HfConfig, mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool)
         expert_intermediate,
         shared_intermediate: c.n_shared_experts.unwrap_or(0) * expert_intermediate,
         router_bias: c.topk_method.as_deref() == Some("noaux_tc") || mt == "glm4_moe_lite",
+        hash_table: None,
         expert_bias: false,
         shared_gate: false,
         scaled_router: false,
@@ -1161,6 +1186,239 @@ fn mla_moe(c: &HfConfig, mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool)
         k.n_layers,
     ));
     Ok((groups, false))
+}
+
+/// DeepSeek-V4 (`deepseek_v4`; the config follows the checkpoint's `inference/model.py`,
+/// `Transformer`): a 512-wide MLA variant (`wq_a` from `q_lora_rank`, `wq_b` heads × `head_dim`,
+/// `wkv` one `head_dim`-wide key/value per token, per-rank query norm and `head_dim` KV norm, an
+/// attention sink per head, grouped low-rank output `wo_a` / `wo_b`) whose cache is split per
+/// layer into a sliding window of `sliding_window` (128) full-resolution tokens and compressed
+/// entries that a `Compressor` pools from every `compress_ratios[layer]` tokens: 4 in the CSA
+/// layers (overlapping windows, plus the lightning indexer) and 128 in the HCA layers (no
+/// indexer); layers whose ratio is 0 (the first two and the last decoder layer) keep the window
+/// only. Above the window a CSA layer reads `index_topk` compressed entries and an HCA layer reads
+/// every compressed entry. Every layer is MoE with a shared expert and a per-expert router bias
+/// (`e_score_correction_bias`); the first `num_hash_layers` layers also store a token-id routing
+/// table (`tid2eid`, `vocab × top_k` int32) and carry no router bias. One MTP layer
+/// (`num_nextn_predict_layers`) with no compressor.
+///
+/// The parameters counted are the weights of the checkpoint's `inference/model.py` (attention,
+/// compressors, indexers, experts, routers, norms), plus the mHC hyper-connection vectors that
+/// `Block` and `Transformer` wrap around each layer when the config says so; those vectors
+/// (`hc_mult > 0`), the FP4 experts' block scales and the `tid2eid` indices are added by
+/// [`crate::model::facts`]-independent code in `ModelSpec::from_hf_config_str` (see
+/// `deepseek_v4_extra`), not here: `tests/models.rs` checks the sum against each checkpoint's
+/// index.
+#[allow(clippy::too_many_lines)]
+fn deepseek_v4_layers(c: &HfConfig, k: &Common) -> Result<(Vec<LayerGroup>, bool), SpecError> {
+    if c.attention_bias == Some(true) {
+        return Err(SpecError::Field {
+            field: "attention_bias",
+            message: "attention biases are not modelled for MLA".into(),
+        });
+    }
+    let field = |field: &'static str, message: String| SpecError::Field { field, message };
+    let head_dim = req(c.head_dim, "head_dim")?;
+    let rope = req(c.qk_rope_head_dim, "qk_rope_head_dim")?;
+    if rope >= head_dim {
+        return Err(field(
+            "qk_rope_head_dim",
+            format!("must be < head_dim ({head_dim})"),
+        ));
+    }
+    let groups_n = req(c.o_groups, "o_groups")?;
+    if !k.heads.is_multiple_of(groups_n) {
+        return Err(field(
+            "o_groups",
+            format!("{} heads are not a multiple of {groups_n} groups", k.heads),
+        ));
+    }
+    let out_lora = OutLora {
+        groups: groups_n,
+        rank: req(c.o_lora_rank, "o_lora_rank")?,
+    };
+    let ratios = c
+        .compress_ratios
+        .as_deref()
+        .ok_or_else(|| field("compress_ratios", "missing".into()))?;
+    // One entry per layer: the decoder layers, then one per MTP layer (vLLM builds the MTP
+    // layer as layer `n_layers`, so it reads entry `n_layers`; the inference code's MTP block
+    // takes the last layer id).
+    let mtp_n = c.num_nextn_predict_layers.unwrap_or(0);
+    let want = k.n_layers + mtp_n;
+    if ratios.len() != want as usize {
+        return Err(field(
+            "compress_ratios",
+            format!(
+                "{} entries for {want} layers (decoder and MTP)",
+                ratios.len()
+            ),
+        ));
+    }
+    req(c.sliding_window, "sliding_window")?;
+    let n_hash = c.num_hash_layers.unwrap_or(0);
+    if n_hash > k.n_layers {
+        return Err(field(
+            "num_hash_layers",
+            format!("{n_hash} > {} layers", k.n_layers),
+        ));
+    }
+    let experts = req(c.n_routed_experts, "n_routed_experts")?;
+    let top_k = req(c.num_experts_per_tok, "num_experts_per_tok")?;
+    if top_k > experts {
+        return Err(field(
+            "num_experts_per_tok",
+            format!("{top_k} > {experts} experts"),
+        ));
+    }
+    let expert_intermediate = req(c.moe_intermediate_size, "moe_intermediate_size")?;
+    let shared = c.n_shared_experts.unwrap_or(0) * expert_intermediate;
+    // The inference code builds an indexer only for ratio-4 layers (CSA).
+    let indexed = |ratio: u32| ratio == 4;
+    // One lightning indexer for all CSA layers: its keys are compressed like the KV entries.
+    let indexer = if ratios.contains(&4) {
+        Some(Indexer {
+            heads: req(c.index_n_heads, "index_n_heads")?,
+            head_dim: req(c.index_head_dim, "index_head_dim")?,
+            topk: req(c.index_topk, "index_topk")?,
+            compressor: Some(Compressor {
+                ratio: 4,
+                overlap: true,
+            }),
+        })
+    } else {
+        None
+    };
+    // One layer's attention: MLA over head_dim-wide entries with grouped output; the compressor
+    // layer also holds its own compressor (and the indexer on CSA layers).
+    let attention_for = |ratio: u32, comp: Option<Compressor>| Attention::Mla {
+        heads: k.heads,
+        q_lora_rank: c.q_lora_rank,
+        kv_lora_rank: head_dim,
+        qk_nope_head_dim: head_dim - rope,
+        qk_rope_head_dim: rope,
+        v_head_dim: head_dim,
+        out_lora: Some(out_lora),
+        compressor: comp,
+        indexer: if indexed(ratio) { indexer } else { None },
+    };
+    let vocab = req(c.vocab_size, "vocab_size")?;
+    let hash_table = vocab.checked_mul(top_k).ok_or_else(|| {
+        field(
+            "vocab_size",
+            format!("hash table {vocab} × {top_k} overflows"),
+        )
+    })?;
+    let moe = |hash: bool| Ffn::Moe {
+        experts,
+        top_k,
+        expert_intermediate,
+        shared_intermediate: shared,
+        router_bias: !hash,
+        hash_table: hash.then_some(hash_table),
+        expert_bias: false,
+        shared_gate: false,
+        scaled_router: false,
+        gated: true,
+    };
+    let mut layers = Vec::with_capacity(k.n_layers as usize);
+    for i in 0..k.n_layers {
+        let ratio = ratios[i as usize];
+        let comp = (ratio > 0).then_some(Compressor {
+            ratio,
+            overlap: indexed(ratio),
+        });
+        layers.push((attention_for(ratio, comp), moe(i < n_hash)));
+    }
+    let mut groups = group_layers(layers, LayerRole::Decoder, 0);
+    groups.extend(group_layers(
+        (0..mtp_n).map(|j| {
+            let ratio = ratios[k.n_layers as usize + j as usize];
+            let comp = (ratio > 0).then_some(Compressor {
+                ratio,
+                overlap: indexed(ratio),
+            });
+            (attention_for(ratio, comp), moe(false))
+        }),
+        LayerRole::Mtp,
+        k.n_layers,
+    ));
+    Ok((groups, false))
+}
+
+/// The `deepseek_v4` adapter: the layer groups (with the window span and compressed cache of
+/// each decoder layer, see `with_v4_caches`).
+fn deepseek_v4(c: &HfConfig, _mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool), SpecError> {
+    let (groups, tied) = deepseek_v4_layers(c, k)?;
+    Ok((with_v4_caches(groups, c, k)?, tied))
+}
+
+/// Each layer of a DeepSeek-V4 model: its span (the `sliding_window` on every decoder layer) and
+/// the compressed cache of the layers whose `compress_ratios` entry is above zero. Groups split
+/// where either differs (the window-only layers, the CSA layers, the HCA layers, the MTP layer).
+fn with_v4_caches(
+    groups: Vec<LayerGroup>,
+    c: &HfConfig,
+    k: &Common,
+) -> Result<Vec<LayerGroup>, SpecError> {
+    let window = req(c.sliding_window, "sliding_window")?;
+    let width = req(c.head_dim, "head_dim")?;
+    let ratios = c.compress_ratios.as_deref().unwrap_or(&[]);
+    let spans: Vec<Span> = (0..k.n_layers)
+        .map(|_| Span {
+            window: Some(window),
+            chunk: None,
+        })
+        .collect();
+    let mut out: Vec<LayerGroup> = Vec::new();
+    for g in groups {
+        for i in g.start..g.end {
+            let span = if i < k.n_layers {
+                spans[i as usize]
+            } else {
+                // MTP layer (index >= decoder layers): the last ratio entry; the sliding window
+                // applies to its attention too.
+                Span {
+                    window: Some(window),
+                    chunk: None,
+                }
+            };
+            let compressed = {
+                let ratio = ratios.get(i as usize).copied().unwrap_or(0);
+                (ratio > 0).then_some(CompressedCache {
+                    ratio,
+                    overlap: ratio == 4,
+                    width,
+                    index_width: if ratio == 4 {
+                        c.index_head_dim.unwrap_or(0)
+                    } else {
+                        0
+                    },
+                })
+            };
+            match out.last_mut() {
+                Some(p)
+                    if p.role == g.role
+                        && p.attention == g.attention
+                        && p.ffn == g.ffn
+                        && p.window == span.window
+                        && p.compressed == compressed
+                        && p.end == i =>
+                {
+                    p.end = i + 1;
+                }
+                _ => out.push(LayerGroup {
+                    start: i,
+                    end: i + 1,
+                    window: span.window,
+                    chunk: None,
+                    compressed,
+                    ..g
+                }),
+            }
+        }
+    }
+    Ok(out)
 }
 
 impl ModelSpec {
@@ -1252,6 +1510,7 @@ impl ModelSpec {
             "kimi_linear" => kimi_linear,
             "glm4_moe" => glm4_moe,
             "deepseek_v2" | "deepseek_v3" | "deepseek_v32" | "kimi_k2" | "glm4_moe_lite" => mla_moe,
+            "deepseek_v4" => deepseek_v4,
             "nemotron_h" => nemotron_h,
             _ => return Err(SpecError::Unsupported(model_type)),
         };
@@ -1267,6 +1526,12 @@ impl ModelSpec {
             tied_embeddings: c.tie_word_embeddings.unwrap_or(tied_default),
             groups,
             vision,
+            v4_extras: if mt == "deepseek_v4" {
+                let (main, mtp_) = super::v4::extras(&c);
+                Some(super::V4Extras { main, mtp: mtp_ })
+            } else {
+                None
+            },
             source: ModelSource {
                 model_type,
                 config_sha256: hex::encode(Sha256::digest(text.as_bytes())),

@@ -44,6 +44,8 @@ without network access. Each directory name is the model name used by Lamport.
 | `glm-4.5-air` | `zai-org/GLM-4.5-Air` (`glm4_moe`; 46 layers: 1 dense + 45 MoE with 128 routed + 1 shared expert, QKV bias, no QK norm, 1 MTP layer) | `a24ceef6ce4f3536971efe9b778bdaa1bab18daa` | 110,468,824,832 (elements) |
 | `glm-4.7` | `zai-org/GLM-4.7` (`glm4_moe`; GLM-4.5 architecture at 202,752 context, 1 MTP layer) | `602d01efcdd332c5238ca4bcede555defbe83eb7` | 358,337,791,296 (elements) |
 | `glm-4.7-flash` | `zai-org/GLM-4.7-Flash` (`glm4_moe_lite`; MLA with 20 query heads, 47 layers: 1 dense + 46 MoE with 64 routed + 1 shared expert, 1 MTP layer) | `7dd20894a642a0aa287e9827cb1a1f7f91386b67` | 31,221,488,576 (elements) |
+| `deepseek-v4-flash` | `deepseek-ai/DeepSeek-V4-Flash` (`deepseek_v4`; 284B params, 13B active, 43 layers: MLA over 512-wide entries with a 128-token sliding window and per-layer compressed KV cache — CSA (ratio 4, overlapping, lightning indexer top-512) and HCA (ratio 128, read in full), window-only layers 0, 1 and 42 — grouped low-rank output, 256 routed + 1 shared expert per layer, 6 per token, hash routing on the first 3 layers, 1 MTP layer; routed experts FP4, shared/attention/indexer/MTP projections FP8 with 128×128 blocks) | `60d8d70770c6776ff598c94bb586a859a38244f1` | 159,609,485,896 bytes (index `total_size`; FP4 + FP8 mixed, see `crates/lamport-core/tests/models.rs`) |
+| `deepseek-v4-pro` | `deepseek-ai/DeepSeek-V4-Pro` (`deepseek_v4`; 1.6T params, hidden 7168, 61 layers: first two layers HCA, then alternating CSA / HCA, last layer window-only; 128 query heads in 16 output groups, 384 routed + 1 shared expert, 6 per token, 1 MTP layer) | `b5968e9190ef611bbf34a7229255be88a0e937c1` | 864,704,792,696 bytes (index `total_size`; see `tests/models.rs`) |
 
 For Qwen3-0.6B-Base the [single file](https://huggingface.co/Qwen/Qwen3-0.6B-Base/blob/da87bfb608c14b7cf20ba1ce41287e8de496c0cd/model.safetensors)
 holds 310 BF16 tensors. Their byte ranges sum to 1,192,135,096 file bytes less the 8-byte
@@ -56,6 +58,25 @@ Gemma 4's full-attention layers (`attention_k_eq_v`) ship no value projection: t
 The GLM-4 MoE checkpoints (`glm4_moe` and `glm4_moe_lite`) report element counts in `model.safetensors.index.json` `total_size` (matching the Hugging Face safetensors totals: all tensors BF16 except each MoE and MTP layer's router `e_score_correction_bias` in FP32). As in DeepSeek-V3, the MTP layer stores its own copies of `embed_tokens` and `shared_head.head` (`2 × vocab × hidden`) that serving engines share with the main model; adding those to `total_params + mtp_params` matches every checkpoint to 0 elements.
 
 Kimi Linear's index `total_size` counts real bytes: every tensor is BF16 except each KDA layer's `A_log` (32 values) and `dt_bias` (4,096 values), stored in FP32 (82,560 elements over 20 layers, 165,120 extra bytes). Its `total_parameters` (49,122,681,728) counts stored elements; 2 × that plus the FP32 extra bytes equals `total_size` to the byte. The 7 MLA full-attention layers cache the latent and rope key (512 + 64 elements per token), so the hybrid stores 7/27 of an all-MLA model's KV.
+
+DeepSeek-V4 (`deepseek_v4`) is a mixed FP4 + FP8 checkpoint: routed expert matrices (main and
+MTP) are FP4 (one I8 byte per two values, plus one F8_E8M0 scale per 32 input elements); the
+shared expert, attention projections (`wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`), the indexer's
+`wq_b`, and the MTP attention, shared-expert, `e_proj` and `h_proj` projections are FP8 with
+128×128 blocks (their scales are also F8_E8M0); norms, router gate weights, compressor
+projections (`wkv`, `wgate`) and norms, the indexer's `weights_proj` and compressor
+weights/norms, embeddings and the LM head are BF16; the mHC vectors, attention sinks, compressor
+position gates (`ape`) and non-hash router biases are FP32; and the hash layers' `tid2eid` tables
+are I64. `total_params` (main model) and `mtp_params`
+count the logical weight elements exactly (FP4 unpacked): 284,334,567,511 + 6,610,048,891 for
+Flash and 1,572,999,528,803 + 25,840,145,979 for Pro; adding the storage scales (8,858,737,664
+and 49,150,268,416) matches every tensor in the index's shard headers
+(see `crates/lamport-core/tests/models.rs`). The compressed CSA/HCA cache stores
+one head-dim-wide entry per `ratio` tokens from token 0 (plus the 128-token sliding window), with
+CSA's indexer keys one `index_head_dim`-wide entry per `ratio` tokens on ratio-4 layers; the first
+`num_hash_layers` layers route by their `vocab × top_k` lookup table and have no router bias.
+
+DeepSeek-V4 also has a published-latency check (`tests/python/test_model.py::test_deepseek_v4_published_latency_trust_check`). It is not an accuracy claim: the test asserts feasibility for every candidate and checks the selected point only, and seven of the 10 published points it lists are outside 20%. The check passes on 1 of 10 (the selected InferenceX SGLang B200 DeepSeek-V4-Pro point at conc 1, public calibration error -19.37%; uncalibrated -80.32%); conc 16 (-16.82%) and conc 32 (-13.83%) stay inside the 20% bound without passing the check. At high concurrency the public calibration is off by -61.21% (Flash, 4 GPUs, conc 1024), -30.90% (Flash, 4 GPUs, conc 4096), +25.54% and +78.63% (Pro, 8 GPUs, conc 1024 and 4096); the uncalibrated datasheet model is 43.60% to 81.68% below the published TPOT except Pro 8 GPUs conc 4096 at +25.04%. Reproduce them by stepping `lamport._core.CostModel` from `DSV4_PUBLISHED_LATENCY` in `tests/python/test_model.py` as that test does (`ctx = 8192 + 1024/2`, `prefill_tokens = 0`, uncalibrated and public calibrations); the per-point errors are listed in the PR body.
 
 The config files are model metadata only (no weights). The models themselves are under their own
 licences (Llama 3.1 and Llama 4 Community Licenses, the Gemma Terms of Use, Apache-2.0 for Qwen3, Mistral and gpt-oss, the DeepSeek model licence, a modified MIT licence for Kimi-K2, the NVIDIA Open Model License for Nemotron Nano v2, MIT for GLM-4.5/4.7).

@@ -210,6 +210,39 @@ def _mamba2(c: dict[str, Any]) -> tuple[Counter[str], int, int]:
     return p, 0, p["attn_qkv"] + p["attn_out"]
 
 
+V4 = "deepseek_v4"
+"""DeepSeek-V4: MLA over 512-wide entries with sliding window + compressed KV cache (CSA: ratio
+4, overlapping, indexed; HCA: ratio 128, read in full), grouped low-rank output projection, MoE
+with a shared expert on every layer, noaux_tc routing, hash-routed first layers."""
+
+
+def v4_compressed(c: dict[str, Any], i: int) -> tuple[int, bool, int, int] | None:
+    """Layer ``i``'s compressed cache (CSA / HCA) as ``(ratio, overlap, width, index_width)``; None
+    for a window-only layer (ratio 0). ``i`` indexes decoder layers then MTP layers."""
+    ratio = c["compress_ratios"][i]
+    if not ratio:
+        return None
+    indexed = ratio == 4
+    return ratio, indexed, c["head_dim"], (c["index_head_dim"] if indexed else 0)
+
+
+def v4_indexer(c: dict[str, Any]) -> bool:
+    return 4 in c["compress_ratios"]
+
+
+def v4_extras(c: dict[str, Any]) -> tuple[int, int]:
+    """DeepSeek-V4 elements outside the counted matrices: ``(main model + head, MTP)``: mHC
+    hyper-connection vectors (two mixing layers per block, one head per block/head)."""
+    layers, mtp, h = c["num_hidden_layers"], c.get("num_nextn_predict_layers", 0), c["hidden_size"]
+    hc = c.get("hc_mult", 0)
+    if not hc:
+        return 0, 0
+    mix, hcd = (2 + hc) * hc, hc * h
+    block = 2 * mix * hcd + 2 * mix + 6
+    head = hc * hcd + hc + 1
+    return layers * block + head, mtp * (block + head)
+
+
 def _attention(  # noqa: PLR0915
     c: dict[str, Any], mt: str, linear: bool = False
 ) -> tuple[Counter[str], int, int]:
@@ -357,6 +390,80 @@ def mtp_layers(c: dict[str, Any], mt: str) -> int:
     return int(n) if n is not None else (1 if mt == "qwen3_next" else 0)
 
 
+def _v4_summary(c: dict[str, Any], total: Counter[str], active0: int) -> dict[str, Any]:
+    """DeepSeek-V4 summary: what `ModelSpec::summary` counts, layer by layer from the config
+    (per-layer ``compress_ratios``: 4 = CSA with overlapping KV and indexer compressors, 128 = HCA
+    with a plain KV compressor, 0 = window only; the MTP layer takes the entries after the
+    decoder layers)."""
+    h, v, n = c["hidden_size"], c["vocab_size"], c["num_hidden_layers"]
+    nh, hd = c["num_attention_heads"], c["head_dim"]
+    ql, kvl = c.get("q_lora_rank") or 0, hd
+    og, ol = c["o_groups"], c["o_lora_rank"]
+    e, ie = c["n_routed_experts"], c["moe_intermediate_size"]
+    shared = c.get("n_shared_experts", 0) * ie
+    k = c["num_experts_per_tok"]
+    n_hash = c.get("num_hash_layers", 0)
+    indexed = 4 in c["compress_ratios"]
+    ih, idim = c.get("index_n_heads", 0), c.get("index_head_dim", 0)
+    mhc_main, mhc_mtp = v4_extras(c)
+    active, kv = active0, 0
+
+    def attn(ratio: int) -> tuple[Counter[str], int, int]:
+        p: Counter[str] = Counter()
+        if ratio:
+            is_csa = ratio == 4 and indexed
+            coff = 1 + int(is_csa)
+            p["attn_qkv"] += 2 * h * coff * kvl
+            p["norm"] += ratio * coff * kvl + kvl
+            if is_csa:
+                p["attn_qkv"] += ql * ih * idim + h * ih + 2 * h * coff * idim
+                p["norm"] += ratio * coff * idim + idim
+        p["attn_qkv"] += h * ql + ql * nh * hd + h * kvl
+        p["norm"] += ql + kvl + nh
+        p["attn_out"] += nh * hd * ol + og * ol * h
+        if ratio:
+            entry = kvl + (idim if ratio == 4 and indexed else 0)
+            kv_e = entry // ratio
+        else:
+            kv_e = kvl
+        return p, kv_e, p["attn_qkv"] + p["attn_out"]
+
+    def ffn(layer_idx: int) -> tuple[Counter[str], int]:
+        p: Counter[str] = Counter()
+        p["expert"] += e * 3 * h * ie
+        p["shared_expert"] += 3 * h * shared
+        if layer_idx < n_hash:
+            p.update({"router": p["router"] + h * e, "hash_table": p["hash_table"] + v * k})
+        else:
+            p["router"] += h * e + e
+        return p, k * 3 * h * ie + 3 * h * shared + h * e
+
+    for i in range(n):
+        cr = v4_compressed(c, i)
+        ap, kvl_e, amm = attn(cr[0] if cr else 0)
+        fp, fa = ffn(i)
+        total += ap + fp + Counter({"norm": 2 * h})
+        active += amm + fa
+        kv += kvl_e
+    mtp = 0
+    for j in range(c.get("num_nextn_predict_layers", 0)):
+        ratio_m = c["compress_ratios"][n + j]
+        ap, _, _ = attn(ratio_m)
+        fp, _ = ffn(n + j)
+        mtp += sum(ap.values()) + sum(fp.values()) + 5 * h + 2 * h * h
+    return {
+        "total_params": sum(total.values()) + mhc_main,
+        "mtp_params": mtp + mhc_mtp,
+        "params_by_class": {k_: val for k_, val in total.items() if val},
+        "active_matmul_params": active,
+        "kv_elements_per_token": kv,
+        "ssm_state_elements": 0,
+        "conv_state_elements": 0,
+        "layers": n,
+        "vision_params": 0,
+    }
+
+
 def summary(c: dict[str, Any]) -> dict[str, Any]:
     """Parameter and KV summary in the same shape as the Rust ``Summary``."""
     raw, c = c, text_config(c)
@@ -367,6 +474,8 @@ def summary(c: dict[str, Any]) -> dict[str, Any]:
     if not tied:
         total["lm_head"] += v * h
     active, kv, ssm, conv = v * h, 0, 0, 0
+    if mt == V4:
+        return _v4_summary(c, total, active)
     pattern = nemotron_h_pattern(c) if mt == NEMOTRON_H else None
     for i in range(n):
         if pattern is not None:  # one mixer (or MLP) per layer, one norm
