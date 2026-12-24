@@ -238,6 +238,7 @@ Median absolute error (median signed error):
 **What it shows:**
 - **Median absolute throughput error ranges from 6% to 12%** across machines with the public calibrations. Without calibration, median signed error ranges from +60% to +113%.
 - **TTFT under load has a median absolute error of 13–37%** after adding the per-request serving overhead. Median signed error is negative on five machines and +2% on MI325X.
+- The B200 row moved from 46 runs and 13% (−3%) TTFT error to 48 runs and 37% (−32%) for two reasons unrelated to routing replay: #214 stopped shipping B200's fitted vLLM prefill efficiency (0.30) because the TPOT-preservation guard failed, so B200 prefill uses the 0.75 default (36% on the same 46 runs), and #275's KV admission makes two Llama-3.1-70B 8k-prompt runs (imax-40030, imax-40752) feasible. On the 46 common runs, routing replay leaves the B200 TTFT median unchanged (36.4%); across all 48 runs it lowers B200 throughput error from 14% to 10%. Main's #342 (FP8 KV on the two B200 vLLM gpt-oss-120b runs, with the refreshed B200 calibration) also moves the other B200 cells.
 - For a TTFT-bound `lamport pd` plan, allow a margin or validate with `lamport bench`.
 
 Six runs were skipped because their batch doesn't fit Lamport's KV reserve at that concurrency; the engine queues requests instead.
