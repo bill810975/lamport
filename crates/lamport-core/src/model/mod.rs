@@ -10,6 +10,7 @@
 pub mod facts;
 pub mod hf;
 pub mod sharding;
+pub mod v4;
 
 use std::collections::BTreeMap;
 
@@ -38,6 +39,8 @@ pub enum TensorClass {
     SharedExpert,
     /// MoE router (gate) and its bias.
     Router,
+    /// Token-id routing lookup table (`tid2eid`), a lookup rather than a matmul.
+    HashTable,
     /// Norm weights and other per-channel vectors.
     Norm,
     /// MTP-specific projections (e.g. DeepSeek `eh_proj`).
@@ -85,6 +88,19 @@ pub enum Attention {
         /// Causal convolution kernel width (`linear_conv_kernel_dim`).
         conv_kernel: u32,
     },
+    /// Kimi Delta Attention (Kimi Linear): channel-wise gated delta-rule linear attention. No KV
+    /// cache; each request keeps a `heads × head_dim × head_dim` recurrent state and a
+    /// short-convolution state over q, k and v. Per-head `A_log` and per-channel `dt_bias` are
+    /// FP32; q, k, v, the decay gate (low-rank `f_a`/`f_b`) and output gate (`g_a`/`g_b`) are
+    /// projected separately.
+    KimiDeltaNet {
+        /// Linear-attention heads (`linear_attn_config.num_heads`).
+        heads: u32,
+        /// Key/value head dimension (`linear_attn_config.head_dim`).
+        head_dim: u32,
+        /// Causal short-convolution width (`linear_attn_config.short_conv_kernel_size`).
+        conv_kernel: u32,
+    },
     /// Mamba-2 selective state-space mixer (Nemotron-H): no KV cache; each request keeps a
     /// fixed-size SSM state (`heads × head_dim × state`) and a short-convolution state over
     /// `x`, `B` and `C`, read and written every step whatever the context.
@@ -111,6 +127,11 @@ pub enum Attention {
         /// Query low-rank dimension; `None` means a full query projection.
         q_lora_rank: Option<u32>,
         /// Latent KV dimension (the cached part, with the rope key).
+        ///
+        /// For DeepSeek-V4's compressed attention (`csa`, `hca`) this is the width of the
+        /// compressed cache entry (`head_dim`, the windowed and compressed KV are one cache of
+        /// `head_dim`-wide entries), not a latent that is up-projected; the cache stays
+        /// replicated under TP as for any MLA latent.
         kv_lora_rank: u32,
         /// Non-rotary query/key dimension per head.
         qk_nope_head_dim: u32,
@@ -118,6 +139,17 @@ pub enum Attention {
         qk_rope_head_dim: u32,
         /// Value dimension per head.
         v_head_dim: u32,
+        /// Grouped low-rank output projection (`o_groups`, `o_lora_rank`): the heads split into
+        /// `o_groups` groups, each `heads / o_groups × value_head_dim → o_lora_rank → hidden`
+        /// (head-major `ColumnParallelLinear` then `RowParallelLinear` in the inference code).
+        /// `None` = a full output projection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        out_lora: Option<OutLora>,
+        /// KV compressor of a compressed-attention layer (DeepSeek-V4 CSA / HCA): drains the
+        /// cache above the sliding window into one entry per `ratio` tokens. Its parameters are
+        /// counted here; what is cached and read is the layer group's `compressed`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compressor: Option<Compressor>,
         /// Lightning indexer of DeepSeek Sparse Attention (DeepSeek-V3.2): each query attends
         /// to the `topk` tokens it scores highest, scored over all cached index keys.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,27 +157,104 @@ pub enum Attention {
     },
 }
 
-/// The lightning indexer of DeepSeek Sparse Attention.
+/// DeepSeek-V4's grouped low-rank output projection (the `o_groups` / `o_lora_rank` fields).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OutLora {
+    /// Output groups (`o_groups`); `heads % groups == 0`.
+    pub groups: u32,
+    /// Low rank per group (`o_lora_rank`).
+    pub rank: u32,
+}
+
+/// What a compressed-attention layer keeps in its cache and how often it reads it.
+///
+/// DeepSeek-V4 (`deepseek_v4`) splits each layer's attention into the last `window` tokens of the
+/// sliding window, kept at full resolution, and the entries that the layer's KV compressor pools
+/// from every `ratio` tokens (`compress_ratios[layer]`: 4 in CSA layers, 128 in HCA layers, 0 in
+/// the 128-token-window-only layers 0, 1 and the last one): one entry per `ratio` tokens, stored
+/// for the whole context. CSA layers (`ratio == 4`) select entries with the lightning indexer
+/// (top-`k` entries); HCA layers read every compressed entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct CompressedCache {
+    /// Tokens pooled into one compressed entry (`compress_ratios[layer]`).
+    pub ratio: u32,
+    /// Compressed entries pooled with overlapping windows (CSA: `2 ×` projections).
+    pub overlap: bool,
+    /// Width of one compressed entry, elements (`head_dim`): the KV compressor's `wkv`/`wgate`
+    /// projections, its gate positions and its entry norm are counted in the parameters.
+    pub width: u32,
+    /// Width of one indexer key entry, elements (`index_head_dim`), for CSA layers whose indexer
+    /// compresses its keys; `0` for HCA (no indexer).
+    pub index_width: u32,
+}
+
+/// Compressed KV cache of DeepSeek-V4's Compressed and Heavily Compressed attention (`csa`,
+/// `hca`): above the 128-token window, cache entries pool `ratio` tokens into one entry with
+/// learned gates (a gated average; `Compressor` in the checkpoint's `inference/model.py`). The
+/// compressor's projections run on every token and are not split across TP (like the latent
+/// projections); the pooled entry is `width` wide (`head_dim` for the KV entries, `index_head_dim`
+/// for the indexer's keys).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Compressor {
+    /// Tokens pooled into one cached entry (`compress_ratios`: 4 for CSA, 128 for HCA).
+    pub ratio: u32,
+    /// Overlapping pooling windows (CSA, `ratio == 4`): each entry pools the current `ratio`
+    /// tokens and the `ratio` before them, so the projections are `2 × width` wide and every
+    /// token is pooled into two entries. HCA pools each token into one entry.
+    pub overlap: bool,
+}
+
+impl Compressor {
+    /// Parameters per layer `(matmul, other)` of a compressor over entries of width `width`: the
+    /// KV and gate projections (`hidden → (1 + overlap) × width`), the learned position gate
+    /// (`ratio × (1 + overlap) × width`) and the entry RMS norm (`width`).
+    pub fn params(hidden: u64, width: u64, ratio: u32, overlap: bool) -> (u64, u64) {
+        let coff = 1 + u64::from(overlap);
+        (
+            2 * hidden * coff * width,
+            u64::from(ratio) * coff * width + width,
+        )
+    }
+}
+
+/// The lightning indexer of DeepSeek Sparse Attention, or of DeepSeek-V4's Compressed Sparse
+/// Attention (which scores compressed entries, `ratio` tokens each).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Indexer {
     /// Indexer heads (`index_n_heads`).
     pub heads: u32,
-    /// Indexer head dimension; one key of this size is cached per token (`index_head_dim`).
+    /// Indexer head dimension; one key of this size is cached per token (`index_head_dim`), or per
+    /// compressed entry (one per `compressor.ratio` tokens, 4 in CSA).
     pub head_dim: u32,
-    /// Tokens each query attends to (`index_topk`).
+    /// Tokens each query attends to (`index_topk`), i.e. `index_topk` compressed entries in CSA.
     pub topk: u32,
+    /// The indexer's own key compressor (CSA): its keys are pooled with the same rule as the KV
+    /// entries, `index_head_dim` wide; `None` for DeepSeek-V3.2, whose index keys are per token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressor: Option<Compressor>,
 }
 
 impl Indexer {
-    /// Parameters per layer: `wq_b` (from the query low rank), `wk`, `weights_proj` (matmuls)
-    /// and `k_norm` (weight and bias).
+    /// Parameters per layer: `wq_b` (from the query low rank), `weights_proj`, and on DeepSeek
+    /// V3.2 `wk` and `k_norm` (weight and bias); DeepSeek-V4's indexer has no `wk`/`k_norm` and
+    /// pools its keys in `compressor` instead.
     pub fn params(&self, hidden: u64, q_lora_rank: u64) -> (u64, u64) {
         let (h, d) = (u64::from(self.heads), u64::from(self.head_dim));
-        (q_lora_rank * h * d + hidden * d + hidden * h, 2 * d)
+        let (mut mm, mut norm) = if self.compressor.is_some() {
+            (q_lora_rank * h * d + hidden * h, 0)
+        } else {
+            (q_lora_rank * h * d + hidden * d + hidden * h, 2 * d)
+        };
+        if let Some(comp) = self.compressor {
+            let (m, n) = Compressor::params(hidden, d, comp.ratio, comp.overlap);
+            mm += m;
+            norm += n;
+        }
+        (mm, norm)
     }
 
-    /// Scoring FLOPs per query token per cached token: a dot product per head, then the
-    /// weighted sum over heads.
+    /// Scoring FLOPs per query token per cached entry (token for V3.2, compressed entry for V4):
+    /// a dot product per head, then the weighted sum over heads.
     pub fn flops_per_context_token(&self) -> u64 {
         2 * u64::from(self.heads) * (u64::from(self.head_dim) + 1)
     }
@@ -195,6 +304,11 @@ pub enum Ffn {
         /// (Nemotron-H relu² experts).
         #[serde(default = "default_true", skip_serializing_if = "is_true")]
         gated: bool,
+        /// DeepSeek-V4 token-id hash routing: entries of the layer's `tid2eid` table
+        /// (`vocab_size × top_k`), whose rows select the experts for each token. `None` = score
+        /// top-k routing; hash-routed layers have no router bias.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash_table: Option<u32>,
     },
 }
 
@@ -247,6 +361,10 @@ pub struct LayerGroup {
     /// mixer, Mamba-2, attention or MLP, behind one pre-norm).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub single_norm: bool,
+    /// Compressed cache entries (DeepSeek-V4 `csa` / `hca`): `ratio` tokens pooled into one entry
+    /// per layer. `None` = none (the layer's KV is the MLA latent or GQA heads, read per token).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressed: Option<CompressedCache>,
 }
 
 /// Where a spec came from (N13 provenance).
@@ -274,8 +392,23 @@ pub struct ModelSpec {
     /// Vision encoder and projector of a vision-language model; `None` for text-only models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision: Option<VisionEncoder>,
+    /// DeepSeek-V4's mHC hyper-connection vectors: checkpoint parameters the counted matrices
+    /// leave out (`v4::extras`). Decoder + head part in `total_params`; MTP part in
+    /// `mtp_params`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v4_extras: Option<V4Extras>,
     /// Provenance.
     pub source: ModelSource,
+}
+
+/// DeepSeek-V4 checkpoint elements outside the counted matrices: mHC vectors (`Block`, `head`,
+/// MTP); one unit of `total_params` / `mtp_params`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct V4Extras {
+    /// Decoder + head elements of `total_params` not in any tensor class.
+    pub main: u64,
+    /// MTP layer elements (mHC head + FP4 scales) not in `mtp_params`.
+    pub mtp: u64,
 }
 
 /// Parameter counts per tensor class.
@@ -352,6 +485,7 @@ fn add(counts: &mut ParamCounts, class: TensorClass, n: u64) {
 
 impl Attention {
     /// Weight parameters of one layer's attention, per class. O(1).
+    #[allow(clippy::too_many_lines)]
     pub fn params(&self, hidden: u64, out: &mut ParamCounts) {
         match *self {
             Attention::Gqa {
@@ -388,6 +522,8 @@ impl Attention {
                 qk_nope_head_dim,
                 qk_rope_head_dim,
                 v_head_dim,
+                out_lora,
+                compressor,
                 indexer,
             } => {
                 let h = u64::from(heads);
@@ -402,6 +538,11 @@ impl Attention {
                     add(out, TensorClass::AttnQkv, mm);
                     add(out, TensorClass::Norm, norm);
                 }
+                if let Some(comp) = compressor {
+                    let (mm, norm) = Compressor::params(hidden, kvl, comp.ratio, comp.overlap);
+                    add(out, TensorClass::AttnQkv, mm);
+                    add(out, TensorClass::Norm, norm);
+                }
                 let q_full = h * (nope + rope);
                 match q_lora_rank {
                     Some(r) => {
@@ -411,13 +552,27 @@ impl Attention {
                     }
                     None => add(out, TensorClass::AttnQkv, hidden * q_full),
                 }
-                add(
-                    out,
-                    TensorClass::AttnQkv,
-                    hidden * (kvl + rope) + kvl * h * (nope + v),
-                );
-                add(out, TensorClass::Norm, kvl);
-                add(out, TensorClass::AttnOut, h * v * hidden);
+                match out_lora {
+                    None => {
+                        add(
+                            out,
+                            TensorClass::AttnQkv,
+                            hidden * (kvl + rope) + kvl * h * (nope + v),
+                        );
+                        add(out, TensorClass::Norm, kvl);
+                        add(out, TensorClass::AttnOut, h * v * hidden);
+                    }
+                    Some(ol) => {
+                        // DeepSeek-V4: one head_dim-wide key/value from hidden, a kv_norm and
+                        // one attention sink per head; grouped low-rank output (wo_a per group
+                        // then wo_b).
+                        let g = u64::from(ol.groups);
+                        let r = u64::from(ol.rank);
+                        add(out, TensorClass::AttnQkv, hidden * kvl);
+                        add(out, TensorClass::Norm, kvl + h);
+                        add(out, TensorClass::AttnOut, h * v * r + g * r * hidden);
+                    }
+                }
             }
             Attention::GatedDeltaNet {
                 key_heads,
@@ -442,6 +597,15 @@ impl Attention {
                     self.conv_channels() * u64::from(conv_kernel) + 2 * vh + vd,
                 );
                 add(out, TensorClass::AttnOut, vh * vd * hidden);
+            }
+            Attention::KimiDeltaNet {
+                heads,
+                head_dim,
+                conv_kernel,
+            } => {
+                let (nh, d) = (u64::from(heads), u64::from(head_dim));
+                let (proj, k) = (nh * d, u64::from(conv_kernel));
+                kda_params(hidden, proj, d, nh, k, out);
             }
             Attention::Mamba2 { .. } => self.mamba2_params(hidden, out),
             Attention::None => {}
@@ -494,6 +658,9 @@ impl Attention {
                 2 * u64::from(key_heads) * u64::from(key_head_dim)
                     + u64::from(value_heads) * u64::from(value_head_dim)
             }
+            Attention::KimiDeltaNet {
+                heads, head_dim, ..
+            } => 3 * u64::from(heads) * u64::from(head_dim),
             Attention::Mamba2 {
                 heads,
                 head_dim,
@@ -520,6 +687,14 @@ impl Attention {
                 u64::from(value_heads) * u64::from(key_head_dim) * u64::from(value_head_dim),
                 self.conv_channels() * u64::from(conv_kernel.saturating_sub(1)),
             ),
+            Attention::KimiDeltaNet {
+                heads,
+                head_dim,
+                conv_kernel,
+            } => (
+                u64::from(heads) * u64::from(head_dim) * u64::from(head_dim),
+                self.conv_channels() * u64::from(conv_kernel.saturating_sub(1)),
+            ),
             Attention::Mamba2 {
                 heads,
                 head_dim,
@@ -540,7 +715,10 @@ impl Attention {
     /// (the chunked parallel form's intra-chunk terms are not modelled). 0 for attention.
     pub fn state_flops_per_token(&self) -> u64 {
         match *self {
-            Attention::GatedDeltaNet { conv_kernel, .. } => {
+            // KDA keeps a channel-wise decay but performs the same single decay multiply, delta
+            // rule read-out/rank-1 update and output read-out per state element as Gated DeltaNet.
+            Attention::GatedDeltaNet { conv_kernel, .. }
+            | Attention::KimiDeltaNet { conv_kernel, .. } => {
                 7 * self.state_elements().0 + 2 * self.conv_channels() * u64::from(conv_kernel)
             }
             // Mamba-2 recurrent step: per state element, decay (1), the `dt·B·x` update (2) and
@@ -562,14 +740,32 @@ impl Attention {
             Attention::Mla {
                 kv_lora_rank,
                 qk_rope_head_dim,
+                out_lora,
+                compressor,
                 indexer,
                 ..
             } => {
-                u64::from(kv_lora_rank)
-                    + u64::from(qk_rope_head_dim)
-                    + indexer.map_or(0, |ix| u64::from(ix.head_dim))
+                // DeepSeek-V2/V3: latent plus rope key per token, plus the indexer's keys.
+                // DeepSeek-V4: window-only layers keep head_dim-wide entries; compressed layers
+                // amortise one head_dim entry (plus the indexer's key on CSA layers) over their
+                // compress ratio.
+                if out_lora.is_some() {
+                    let entry =
+                        u64::from(kv_lora_rank) + indexer.map_or(0, |ix| u64::from(ix.head_dim));
+                    match compressor {
+                        Some(comp) => entry / u64::from(comp.ratio.max(1)),
+                        None => u64::from(kv_lora_rank),
+                    }
+                } else {
+                    u64::from(kv_lora_rank)
+                        + u64::from(qk_rope_head_dim)
+                        + indexer.map_or(0, |ix| u64::from(ix.head_dim))
+                }
             }
-            Attention::GatedDeltaNet { .. } | Attention::Mamba2 { .. } | Attention::None => 0,
+            Attention::GatedDeltaNet { .. }
+            | Attention::KimiDeltaNet { .. }
+            | Attention::Mamba2 { .. }
+            | Attention::None => 0,
         }
     }
 
@@ -603,7 +799,10 @@ impl Attention {
                     }
                 }
             }
-            Attention::GatedDeltaNet { .. } | Attention::Mamba2 { .. } | Attention::None => 0,
+            Attention::GatedDeltaNet { .. }
+            | Attention::KimiDeltaNet { .. }
+            | Attention::Mamba2 { .. }
+            | Attention::None => 0,
         }
     }
 }
@@ -616,6 +815,19 @@ pub enum AttnMode {
     Decode,
     /// Prompt processing.
     Prefill,
+}
+
+/// KDA weights: q, k, v and the beta projection; the decay gate's low-rank `f_a`/`f_b` and the
+/// output gate's `g_a`/`g_b`; the three short convolutions, `A_log`, `dt_bias` and the gated output
+/// norm over one head.
+fn kda_params(hidden: u64, proj: u64, d: u64, nh: u64, k: u64, out: &mut ParamCounts) {
+    add(
+        out,
+        TensorClass::AttnQkv,
+        hidden * (3 * proj + 2 * d + nh) + 2 * d * proj,
+    );
+    add(out, TensorClass::Norm, 3 * proj * k + nh + proj + d);
+    add(out, TensorClass::AttnOut, proj * hidden);
 }
 
 impl Ffn {
@@ -644,6 +856,7 @@ impl Ffn {
                 shared_gate,
                 scaled_router,
                 gated,
+                hash_table,
                 ..
             } => {
                 let e = u64::from(experts);
@@ -670,6 +883,9 @@ impl Ffn {
                         + if router_bias { e } else { 0 }
                         + if shared_gate { hidden } else { 0 },
                 );
+                if let Some(table) = hash_table {
+                    add(out, TensorClass::HashTable, u64::from(table));
+                }
             }
         }
     }
@@ -817,6 +1033,7 @@ impl ModelSpec {
     pub fn summary(&self) -> Summary {
         let h = u64::from(self.hidden);
         let by_class = self.params_by_class();
+        let extras = self.v4_extras.as_ref();
         let mut active = u64::from(self.vocab) * h; // LM head (tied or not)
         let mut kv = 0;
         let (mut ssm, mut conv) = (0, 0);
@@ -841,9 +1058,10 @@ impl ModelSpec {
             .iter()
             .filter(|g| g.role == LayerRole::Mtp)
             .map(|g| u64::from(g.len()) * g.layer_params(h).values().sum::<u64>())
-            .sum();
+            .sum::<u64>()
+            + extras.map_or(0, |e| e.mtp);
         Summary {
-            total_params: by_class.values().sum(),
+            total_params: extras.map_or(0, |e| e.main) + by_class.values().sum::<u64>(),
             mtp_params,
             params_by_class: by_class,
             active_matmul_params: active,

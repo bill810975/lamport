@@ -1,0 +1,142 @@
+[
+  {
+    "file": "training.jsonl",
+    "start_utc": "2026-12-21T22:33:38Z",
+    "end_utc": "2026-12-21T22:37:30Z",
+    "servers": [
+      {
+        "arm": "D",
+        "completions_http_200": 492,
+        "grouped_blocks": 585,
+        "backend": "MLX GPU 0",
+        "batched_tokens": 2048
+      }
+    ]
+  },
+  {
+    "file": "ab.json",
+    "start_utc": "2026-12-21T22:38:33Z",
+    "end_utc": "2026-12-21T22:41:47Z",
+    "servers": [
+      {
+        "arm": "D",
+        "completions_http_200": 136,
+        "grouped_blocks": 585,
+        "backend": "MLX GPU 0",
+        "batched_tokens": 2048
+      },
+      {
+        "arm": "P",
+        "completions_http_200": 136,
+        "grouped_blocks": 585,
+        "backend": "MLX GPU 0",
+        "batched_tokens": 2048
+      }
+    ]
+  },
+  {
+    "file": "pair2.json",
+    "start_utc": "2026-12-21T22:42:26Z",
+    "end_utc": "2026-12-21T22:45:38Z",
+    "servers": [
+      {
+        "arm": "P",
+        "completions_http_200": 136,
+        "grouped_blocks": 585,
+        "backend": "MLX GPU 0",
+        "batched_tokens": 2048
+      },
+      {
+        "arm": "D",
+        "completions_http_200": 136,
+        "grouped_blocks": 585,
+        "backend": "MLX GPU 0",
+        "batched_tokens": 2048
+      }
+    ]
+  },
+  {
+    "file": "pair3.json",
+    "start_utc": "2026-12-21T22:45:46Z",
+    "end_utc": "2026-12-21T22:48:54Z",
+    "servers": [
+      {
+        "arm": "P",
+        "completions_http_200": 136,
+        "grouped_blocks": 585,
+        "backend": "MLX GPU 0",
+        "batched_tokens": 2048
+      },
+      {
+        "arm": "D",
+        "completions_http_200": 136,
+        "grouped_blocks": 585,
+        "backend": "MLX GPU 0",
+        "batched_tokens": 2048
+      }
+    ]
+  },
+  {
+    "file": "pair4.json",
+    "start_utc": "2026-12-21T22:49:04Z",
+    "end_utc": "2026-12-21T22:52:19Z",
+    "servers": [
+      {
+        "arm": "D",
+        "completions_http_200": 136,
+        "grouped_blocks": 585,
+        "backend": "MLX GPU 0",
+        "batched_tokens": 2048
+      },
+      {
+        "arm": "P",
+        "completions_http_200": 136,
+        "grouped_blocks": 585,
+        "backend": "MLX GPU 0",
+        "batched_tokens": 2048
+      }
+    ]
+  },
+  {
+    "file": "burst1.json",
+    "start_utc": "2026-12-21T22:52:35Z",
+    "end_utc": "2026-12-21T22:55:46Z",
+    "servers": [
+      {
+        "arm": "D",
+        "completions_http_200": 144,
+        "grouped_blocks": 585,
+        "backend": "MLX GPU 0",
+        "batched_tokens": 2048
+      },
+      {
+        "arm": "P",
+        "completions_http_200": 144,
+        "grouped_blocks": 585,
+        "backend": "MLX GPU 0",
+        "batched_tokens": 2048
+      }
+    ]
+  },
+  {
+    "file": "burst2.json",
+    "start_utc": "2026-12-21T22:55:54Z",
+    "end_utc": "2026-12-21T22:59:23Z",
+    "servers": [
+      {
+        "arm": "P",
+        "completions_http_200": 144,
+        "grouped_blocks": 585,
+        "backend": "MLX GPU 0",
+        "batched_tokens": 2048
+      },
+      {
+        "arm": "D",
+        "completions_http_200": 144,
+        "grouped_blocks": 585,
+        "backend": "MLX GPU 0",
+        "batched_tokens": 2048
+      }
+    ]
+  }
+]

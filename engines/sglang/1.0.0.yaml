@@ -51,6 +51,14 @@ rules:
     check: "heads.q == 0 || heads.q % group == 0"
     source: {file: models/deepseek_v2.py, symbol: DeepseekV2AttentionMLA.__init__,
              cond: "assert num_heads % attn_tp_size == 0"}
+  - id: o_groups
+    on: {primitive: column, part_of: attention}
+    group: attn
+    check: "heads.groups == 0 || heads.groups % group == 0"
+    effect: refuse_unchecked
+    reason: "SGLang floor-divides n_groups by attention TP and views wo_a per group"
+    source: {file: models/deepseek_v4.py, symbol: DeepseekV4Attention.__init__,
+             cond: "self.n_local_groups = self.n_groups // self.attn_tp_size"}
   - id: attn_column_out
     on: {primitive: column, part_of: attention}
     group: attn
@@ -98,6 +106,12 @@ rules:
     reason: "SGLang floor-divides num_k_heads by the attention TP size without a check, giving wrong shapes"
     source: {file: models/qwen3_next.py, symbol: Qwen3GatedDeltaNet.__init__,
              cond: "num_k_heads=self.num_k_heads // self.attn_tp_size"}
+  - id: kda_heads
+    on: {primitive: kda}
+    group: attn
+    check: "heads.q % group == 0"
+    source: {file: models/kimi_linear.py, symbol: KimiDeltaAttention.__init__,
+             cond: "_get_kda_local_num_heads(num_heads, shard_tp_size): num_heads % tp_size == 0"}
   - id: mamba_heads
     on: {primitive: mamba}
     group: attn
@@ -167,6 +181,14 @@ architectures:
   DeepseekV32ForCausalLM:
     extra:
       - id: deepseek_v32_tp_le_experts
+        on: {primitive: fused_moe}
+        group: dense
+        check: "group <= experts"
+        source: {file: models/deepseek_v2.py, symbol: DeepseekV2MoE.__init__,
+                 cond: "self.tp_size > config.n_routed_experts"}
+  DeepseekV4ForCausalLM:
+    extra:
+      - id: deepseek_v4_tp_le_experts
         on: {primitive: fused_moe}
         group: dense
         check: "group <= experts"

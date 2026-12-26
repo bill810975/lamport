@@ -61,6 +61,10 @@ def _check(args: argparse.Namespace) -> int:
 
 def _plan(args: argparse.Namespace) -> int:
     try:
+        if len(set(args.engine or [])) > 1 and (
+            args.calibration == "public" or args.engine_calibration
+        ):
+            return _plan_engine_comparison(args)
         return _plan_checked(args)
     except ValueError as e:
         print(f"lamport plan: {e}", file=sys.stderr)
@@ -182,6 +186,327 @@ def _plan_mix(args: argparse.Namespace) -> None:
     print(f"wrote {path}")
 
 
+def _plan_options(
+    args: argparse.Namespace,
+    *,
+    calibration: str | None = None,
+    engines: Sequence[str] | None = None,
+    include_engine_groups: bool = False,
+    spec: speculative.Speculative | None = None,
+) -> dict[str, Any]:
+    return {
+        "concurrency": args.concurrency,
+        "context": args.context,
+        "workload": args.workload,
+        "devices": args.devices,
+        "weight_format": args.weights,
+        "expert_format": args.experts,
+        "state_format": args.state,
+        "lora": _lora(args),
+        "kv_format": args.kv,
+        "compute_format": args.compute,
+        "groups": [int(g) for g in args.groups.split(",")],
+        "mode": args.mode or ("engine" if (engines or args.engine) else "hal"),
+        "tpot_target_s": args.tpot_target_ms / 1e3 if args.tpot_target_ms else None,
+        "export": args.export is not None,
+        "calibration": args.calibration if calibration is None else calibration,
+        "engines": list(dict.fromkeys(args.engine or [])) if engines is None else list(engines),
+        "max_model_len": args.max_model_len,
+        "usd_per_device_hour": args.usd_per_device_hour,
+        "redundant_per_rank": [int(r) for r in args.redundant_experts_per_rank.split(",")],
+        "uneven_stages": not args.even_stages,
+        "simulate_requests": args.sim_requests,
+        "kv_probability": args.kv_probability,
+        "exact_stages": args.exact_stages,
+        "knobs": args.knob or (),
+        "include_engine_groups": include_engine_groups,
+        "speculative": spec,
+    }
+
+
+def _engine_calibrations(args: argparse.Namespace) -> dict[str, str]:
+    engines = list(dict.fromkeys(args.engine or []))
+    mappings: dict[str, str] = {}
+    for spec in args.engine_calibration or []:
+        engine, sep, path = spec.partition("=")
+        if not sep or engine not in engines or not path:
+            raise ValueError(
+                f"--engine-calibration must be ENGINE=FILE for a requested engine: {spec!r}"
+            )
+        if engine in mappings:
+            raise ValueError(f"give --engine-calibration {engine}=FILE only once")
+        mappings[engine] = path
+
+    if args.calibration and args.engine_calibration:
+        raise ValueError("use --calibration or --engine-calibration, not both")
+    if args.calibration:
+        if args.calibration != "public":
+            raise ValueError(
+                "multi-engine plans need per-engine calibrations; use --calibration public "
+                "or --engine-calibration ENGINE=FILE"
+            )
+        name = machine.load(args.machine).data["name"]
+        for engine in engines:
+            try:
+                resolved = public.resolve("public", name, engine)
+            except ValueError:
+                continue
+            mappings[engine] = str(resolved.path)
+            print(resolved.describe())
+    return mappings
+
+
+def _engine_comparison_analysis(
+    winner: Mapping[str, Any], other: Mapping[str, Any], winner_engine: str, other_engine: str
+) -> list[dict[str, Any]]:
+    winner_ir, other_ir = winner["plan"], other["plan"]
+    winner_split, other_split = winner_ir["split"], other_ir["split"]
+    winner_breakdown = winner_ir["analysis"]["breakdown"]
+    other_breakdown = other_ir["analysis"]["breakdown"]
+    return [
+        {
+            "term": "sharding_group",
+            "detail": (
+                f"{winner_engine} selects tp={winner_split['tp']}, dp={winner_split['dp']}, "
+                f"pp={winner_split['pp']}, ep={winner_split['expert_parallel']} with profile "
+                f"groups {winner['engine_groups']}; {other_engine} selects "
+                f"tp={other_split['tp']}, dp={other_split['dp']}, "
+                f"pp={other_split['pp']}, ep={other_split['expert_parallel']} with profile "
+                f"groups {other['engine_groups']}."
+            ),
+        },
+        {
+            "term": "per_step_overhead",
+            "detail": (
+                f"critical-stage host overhead is {winner_breakdown['host_s'] * 1e3:.3f} ms "
+                f"for {winner_engine} vs {other_breakdown['host_s'] * 1e3:.3f} ms for "
+                f"{other_engine}; layer overhead is "
+                f"{winner_breakdown['overhead_s'] * 1e3:.3f} ms vs "
+                f"{other_breakdown['overhead_s'] * 1e3:.3f} ms."
+            ),
+        },
+        {
+            "term": "bandwidth_fit",
+            "detail": (
+                f"critical-stage memory-bound time is "
+                f"{winner_breakdown['memory_bound_s'] * 1e3:.3f} ms for {winner_engine} vs "
+                f"{other_breakdown['memory_bound_s'] * 1e3:.3f} ms for {other_engine}."
+            ),
+        },
+    ]
+
+
+def _unplanned_engine(engine: str, status: str, reason: str) -> dict[str, Any]:
+    return {
+        "engine": engine,
+        "status": status,
+        "reason": reason,
+        "plan": None,
+        "launch": None,
+        "search": None,
+        "ties": None,
+        "export": None,
+        "load": None,
+        "engine_groups": None,
+    }
+
+
+def _engine_groups(result: Mapping[str, Any], engine: str) -> dict[str, int]:
+    groups = result["engine_groups"]
+    if isinstance(groups, dict):
+        selected = groups.get(engine)
+        if isinstance(selected, dict):
+            return dict(selected)
+        return dict(groups)
+    if isinstance(groups, list):
+        for entry in groups:
+            if isinstance(entry, list) and len(entry) == 2:
+                name, selected = entry
+                if name == engine and isinstance(selected, dict):
+                    return dict(selected)
+        if len(groups) == 1 and isinstance(groups[0], list) and len(groups[0]) == 2:
+            selected = groups[0][1]
+            if isinstance(selected, dict):
+                return dict(selected)
+    return {}
+
+
+def _engine_plan_entry(
+    args: argparse.Namespace,
+    engine: str,
+    calibration: str | None,
+    machine_name: str,
+    spec: speculative.Speculative | None,
+) -> dict[str, Any]:
+    if calibration is None:
+        detail = (
+            f"No public calibration for {machine_name} on {engine}."
+            if args.calibration == "public"
+            else f"No calibration was supplied for {engine}."
+        )
+        return _unplanned_engine(
+            engine, "no_calibration", detail + " This engine is excluded from comparison."
+        )
+    result = planner.plan(
+        args.model,
+        args.machine,
+        **_plan_options(args, calibration=calibration, engines=[engine],
+                        include_engine_groups=True, spec=spec),
+    )  # fmt: skip
+    if result is None:
+        return _unplanned_engine(
+            engine, "no_feasible_plan", "No feasible plan for this engine and calibrated machine."
+        )
+    return {
+        "engine": engine,
+        "status": "planned",
+        "reason": None,
+        "plan": result["ir"],
+        "launch": result["launch"][engine],
+        "search": result["search"],
+        "ties": result["ties"],
+        "export": result["export"],
+        "load": result.get("load"),
+        "engine_groups": _engine_groups(result, engine),
+    }
+
+
+def _compare_engine_entries(
+    entries: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    planned = [entry for entry in entries if entry["status"] == "planned"]
+    planned.sort(key=lambda entry: entry["plan"]["prediction"]["tpot_s"])
+    tie_band = float(planned[0]["ties"]["band"]) if planned else 0.10
+    comparison: dict[str, Any] = {
+        "basis": "predicted_tpot",
+        "tie_band": tie_band,
+        "status": "insufficient_calibrated_engines",
+        "winner": None,
+        "tied_engines": [],
+        "analysis": [],
+    }
+    if len(planned) < 2:
+        return comparison, planned
+    best_tpot = planned[0]["plan"]["prediction"]["tpot_s"]
+    tied = [
+        entry
+        for entry in planned
+        if entry["plan"]["prediction"]["tpot_s"] <= best_tpot * (1.0 + tie_band)
+    ]
+    if len(tied) > 1:
+        comparison.update(status="tie", tied_engines=[entry["engine"] for entry in tied])
+    else:
+        comparison.update(
+            status="winner",
+            winner=planned[0]["engine"],
+            analysis=_engine_comparison_analysis(
+                planned[0], planned[1], planned[0]["engine"], planned[1]["engine"]
+            ),
+        )
+    return comparison, planned
+
+
+def _write_engine_outputs(args: argparse.Namespace, planned: Sequence[dict[str, Any]]) -> int:
+    for entry in planned:
+        engine, ir, launch = entry["engine"], entry["plan"], entry["launch"]
+        if args.export:
+            path = Path(args.export)
+            export_path = path.with_name(f"{path.stem}.{engine}.export{path.suffix}")
+            _write_json(str(export_path), entry["export"])
+            print(f"wrote {export_path}")
+        out = Path(args.output)
+        launch_path = out.with_name(f"{out.stem}.{engine}.json")
+        _write_json(str(launch_path), launch)
+        status = "realisable" if launch["realisable"] else "NOT realisable"
+        print(
+            f"{engine} ({status}; verified against {launch['verified_against']}), "
+            f"{launch['replicas']} x {launch['devices_per_replica']} devices"
+        )
+        print(f"wrote {launch_path}")
+        framework_args = argparse.Namespace(**vars(args))
+        for field in ("export_shardy", "export_dtensor"):
+            path = getattr(framework_args, field)
+            if path:
+                target = Path(path)
+                setattr(
+                    framework_args,
+                    field,
+                    str(target.with_name(f"{target.stem}.{engine}{target.suffix}")),
+                )
+        code = _export_frameworks(framework_args, ir)
+        if code:
+            return code
+    return 0
+
+
+def _print_engine_comparison(comparison: Mapping[str, Any]) -> None:
+    tie_band = comparison["tie_band"]
+    if comparison["status"] == "winner":
+        print(
+            f"overall pick: {comparison['winner']} "
+            f"(other calibrated engines are outside the {tie_band:.0%} tie band)"
+        )
+        for item in comparison["analysis"]:
+            print(f"  {item['term']}: {item['detail']}")
+    elif comparison["status"] == "tie":
+        print(
+            f"overall: tie between {', '.join(comparison['tied_engines'])} "
+            f"(within the {tie_band:.0%} tie band)"
+        )
+    else:
+        print("overall: no cross-engine pick; fewer than two calibrated feasible plans")
+
+
+def _plan_engine_comparison(args: argparse.Namespace) -> int:
+    if args.mix:
+        raise ValueError("--mix cannot be combined with a multi-engine comparison")
+    if args.mode == "hal":
+        raise ValueError(
+            "multi-engine comparison uses engine mode; omit --mode or pass --mode engine"
+        )
+    if args.calibration and args.calibration.startswith("public:"):
+        raise ValueError(
+            "multi-engine comparison uses --calibration public to resolve each engine's "
+            "calibration; use --engine-calibration for explicit files"
+        )
+    engines = list(dict.fromkeys(args.engine))
+    spec = speculative.from_args(args)
+    _print_speculative(spec, args)
+    calibrations = _engine_calibrations(args)
+    machine_name = machine.load(args.machine).data["name"]
+    entries = [
+        _engine_plan_entry(args, engine, calibrations.get(engine), machine_name, spec)
+        for engine in engines
+    ]
+    for entry in entries:
+        if entry["status"] != "planned":
+            print(f"{entry['engine']}: {entry['reason']}")
+        else:
+            prediction = entry["plan"]["prediction"]
+            print(
+                f"{entry['engine']}: tp={entry['plan']['split']['tp']} "
+                f"dp={entry['plan']['split']['dp']} pp={entry['plan']['split']['pp']} "
+                f"ep={entry['plan']['split']['expert_parallel']} "
+                f"groups={entry['plan']['split']['groups_in_flight']}; "
+                f"{prediction['tpot_s'] * 1e3:.3f} ms/token (calibrated)"
+            )
+    comparison, planned = _compare_engine_entries(entries)
+    _write_json(
+        args.output,
+        {
+            "schema": "plan-comparison-v1",
+            "comparison": comparison,
+            "engines": entries,
+        },
+    )
+    code = _write_engine_outputs(args, planned)
+    if code:
+        return code
+    _print_engine_comparison(comparison)
+    print(f"wrote {args.output}")
+    return 0
+
+
 def _print_speculative(spec: speculative.Speculative | None, args: argparse.Namespace) -> None:
     if spec is not None:
         print(spec.describe())
@@ -191,34 +516,12 @@ def _print_speculative(spec: speculative.Speculative | None, args: argparse.Name
 
 def _plan_checked(args: argparse.Namespace) -> int:
     spec = speculative.from_args(args)
+    if args.engine_calibration:
+        raise ValueError("--engine-calibration requires at least two --engine options")
     result = planner.plan(
         args.model,
         args.machine,
-        concurrency=args.concurrency,
-        context=args.context,
-        workload=args.workload,
-        devices=args.devices,
-        weight_format=args.weights,
-        expert_format=args.experts,
-        state_format=args.state,
-        lora=_lora(args),
-        kv_format=args.kv,
-        compute_format=args.compute,
-        groups=[int(g) for g in args.groups.split(",")],
-        mode=args.mode or ("engine" if args.engine else "hal"),
-        tpot_target_s=args.tpot_target_ms / 1e3 if args.tpot_target_ms else None,
-        export=args.export is not None,
-        calibration=args.calibration,
-        engines=args.engine or [],
-        max_model_len=args.max_model_len,
-        usd_per_device_hour=args.usd_per_device_hour,
-        redundant_per_rank=[int(r) for r in args.redundant_experts_per_rank.split(",")],
-        uneven_stages=not args.even_stages,
-        simulate_requests=args.sim_requests,
-        kv_probability=args.kv_probability,
-        exact_stages=args.exact_stages,
-        knobs=args.knob or (),
-        speculative=spec,
+        **_plan_options(args, spec=spec),
     )
     if result is None:
         print("no feasible plan: the model and KV do not fit this machine", file=sys.stderr)
@@ -292,6 +595,12 @@ def _plan_checked(args: argparse.Namespace) -> int:
     if args.export:
         Path(args.export).write_text(json.dumps(result["export"], indent=2), encoding="utf-8")
         print(f"wrote {args.export}")
+    return _write_single_engine_outputs(args, ir, result)
+
+
+def _write_single_engine_outputs(
+    args: argparse.Namespace, ir: dict[str, Any], result: dict[str, Any]
+) -> int:
     code = _export_frameworks(args, ir)
     if code:
         return code
@@ -324,7 +633,7 @@ def _fit_prefill(args: argparse.Namespace, root: Path, base: dict[str, Any],
     """Stage 2 of ``calibrate public --prefill``: prefill efficiency and serving overhead from
     low-concurrency TTFT, decode held at the stage-1 fit ``f``."""
     fx = {e.name: e.value for e in f.estimates}
-    sp = public.space(base, public.PREFILL_PARAMS, fx)
+    sp = public.space(base, public.PREFILL_PARAMS, fx, engine=args.engine)
     pr = public.Predictor(root, base, sp)
     ttft = []
     for p in pts:
@@ -338,7 +647,9 @@ def _fit_prefill(args: argparse.Namespace, root: Path, base: dict[str, Any],
         limit = public.TTFT_MAX_CONCURRENCY
         raise SystemExit(f"calibrate public: --prefill needs TTFT points at concurrency <= "
                          f"{limit} for this machine and engine")  # fmt: skip
-    return public.fit_points(root, args.machine, ttft, public.PREFILL_PARAMS, fixed=fx)
+    return public.fit_points(
+        root, args.machine, ttft, public.PREFILL_PARAMS, fixed=fx, engine=args.engine
+    )
 
 
 def _print_public_fit(
@@ -401,7 +712,7 @@ def _calibrate_public(args: argparse.Namespace) -> int:
     sel = [p for p in pts if p.machine == args.machine and p.engine == args.engine
            and p.metric in ("tpot", "itl", "e2e")]  # fmt: skip
     base = machine.load(root / "machines" / f"{args.machine}.yaml").data
-    sp = public.space(base, names)
+    sp = public.space(base, names, engine=args.engine)
     pr = public.Predictor(root, base, sp)
     usable = []
     for p in sel:
@@ -412,9 +723,13 @@ def _calibrate_public(args: argparse.Namespace) -> int:
         usable.append(p)
     if not usable:
         raise SystemExit(f"calibrate public: no usable {args.engine} points for {args.machine}")
-    f = public.fit_points(root, args.machine, usable, names)
+    f = public.fit_points(root, args.machine, usable, names, engine=args.engine)
     dropped = len(sel) - len(usable)
-    loso = public.leave_one_source_out(root, args.machine, usable, names) if args.held_out else None
+    loso = (
+        public.leave_one_source_out(root, args.machine, usable, names, engine=args.engine)
+        if args.held_out
+        else None
+    )
     f2 = _fit_prefill(args, root, base, pts, f) if args.prefill else None
     doc = public.to_calibration(f, base, f2)
     out = args.output or f"{args.machine}.{args.engine}.calib.yaml"
@@ -1093,6 +1408,18 @@ def _warn_leaks(args: argparse.Namespace) -> None:
 
 
 def _schema(args: argparse.Namespace) -> int:
+    if args.name is not None and not args.draft:
+        print("lamport schema: --name goes with --draft", file=sys.stderr)
+        return 2
+    if args.draft:
+        from lamport import machine_draft  # noqa: PLC0415 - only --draft needs it
+
+        try:
+            print(machine_draft.draft(args.name), end="")
+        except ValueError as e:
+            print(f"lamport schema: {e}", file=sys.stderr)
+            return 2
+        return 0
     print(json.dumps(machine.schema(), indent=2))
     return 0
 
@@ -1507,6 +1834,8 @@ def _pd_hetero(args: argparse.Namespace, formats: dict[str, Any]) -> int:
             tpot_target_s=args.tpot_target_ms / 1e3 if args.tpot_target_ms else None,
             formats=formats, chunk=args.chunk, budget=args.budget,
             max_model_len=args.max_model_len, speculative=args.speculative,
+            prefix_cache=not args.no_prefix_cache, prefix_cache_tier=args.prefix_cache_tier,
+            decode_prefix_cache_tier=args.decode_prefix_cache_tier,
         )  # fmt: skip
         result = tail.HeteroTailPlanner(hs, **_tail_options(args)).run() if args.tail else hs.run()
     except (ValueError, bench.BenchError, OSError) as e:
@@ -1624,20 +1953,31 @@ def _pd_speculative(args: argparse.Namespace) -> int | None:
 
 # Flags a graph file replaces (machines, calibration, prices, links per pool) or that need one
 # model's layout (launches, records, the simulator), refused with --deployment-graph.
-_GRAPH_REFUSED = ("machine", "decode_machine", "mix", "tail", "simulate", "engine",
+_GRAPH_REFUSED = ("machine", "decode_machine", "mix",
                   "calibration", "decode_calibration", "prices", "decode_prices", "available",
                   "decode_available", "link_bytes_per_s", "link_capacity_bytes_per_s",
                   "link_overhead_us", "kv_relayout", "kv_layerwise", "decode_engine",
-                  "decode_weights", "decode_kv", "decode_experts")  # fmt: skip
+                  "decode_weights", "decode_kv", "decode_experts", "prefix_cache_tier",
+                  "decode_prefix_cache_tier")  # fmt: skip
 
 
 def _graph_refusal(args: argparse.Namespace) -> str | None:
     """Why ``pd --deployment-graph`` can't run with these flags, or None."""
     for flag in _GRAPH_REFUSED:
         if getattr(args, flag):
-            later = flag in ("mix", "tail", "simulate", "engine")
+            later = flag == "mix"
             what = "not for graphs yet" if later else "the graph file sets it per pool or link"
             return f"--{flag.replace('_', '-')} with --deployment-graph: {what}"
+    if args.tail and (args.target_rps or args.deployment):
+        return (
+            "--tail with --deployment-graph certifies the highest rate: drop --target-rps "
+            "and --deployment"
+        )
+    if args.tail and args.simulate:
+        return "--tail simulates already; drop --simulate"
+    if args.engine and not args.deployment:
+        return ("with --deployment-graph, launch settings go into the deployment record: add "
+                "--deployment FILE")  # fmt: skip
     return None
 
 
@@ -1655,7 +1995,8 @@ def _pd_graph(args: argparse.Namespace, formats: dict[str, Any]) -> int:
             ttft_target_s=args.ttft_target_ms / 1e3 if args.ttft_target_ms else None,
             tpot_target_s=args.tpot_target_ms / 1e3 if args.tpot_target_ms else None,
             chunk=args.chunk, budget=args.budget, max_model_len=args.max_model_len,
-            speculative=args.speculative,
+            speculative=args.speculative, engines=tuple(args.engine or ()),
+            prefix_cache=not args.no_prefix_cache,
         )  # fmt: skip
         for p in gs.pools:
             if p.calibration_note:
@@ -1663,13 +2004,18 @@ def _pd_graph(args: argparse.Namespace, formats: dict[str, Any]) -> int:
         files = [f for p in gs.pools for f in (p.machine, p.prices, p.calibration)]
         for w in vendor.leak_warnings(files, [args.output]):
             print(f"lamport: warning: {w}", file=sys.stderr)
-        result = graph.run(gs, rates, exact=args.exact)
+        if args.tail:
+            result = tail.GraphTailPlanner(gs, exact=args.exact, **_tail_options(args)).run()
+        else:
+            result = graph.run(gs, rates, exact=args.exact)
+            if args.simulate and (sol := gs.raw(exact=args.exact)) is not None:
+                result["simulation"] = graph.simulate_solution(gs, sol, requests=args.simulate)
         record = (gs.deployment(rates[0] if rates else None, exact=args.exact)
                   if args.deployment else None)  # fmt: skip
     except (ValueError, OSError, yaml.YAMLError) as e:
         print(f"lamport pd: {e}", file=sys.stderr)
         return 2
-    print(graph.report(result))
+    print(tail.graph_report(result) if args.tail else graph.report(result))
     if args.output:
         _write_json(args.output, result)
         print(f"wrote {args.output}")
@@ -1679,8 +2025,10 @@ def _pd_graph(args: argparse.Namespace, formats: dict[str, Any]) -> int:
                   file=sys.stderr)  # fmt: skip
             return 0
         _write_json(args.deployment, record)
+        launched = sum(bool(r.get("launch")) for r in record["roles"])
+        what = f"{launched} with launch settings" if launched else "plan only"
         print(f"wrote {args.deployment} (deployment-v2, kind graph: {len(record['roles'])} "
-              f"roles on {len(record['pools'])} pools; plan only)")  # fmt: skip
+              f"roles on {len(record['pools'])} pools; {what})")  # fmt: skip
     return 0
 
 
@@ -1707,7 +2055,7 @@ def _pd(args: argparse.Namespace) -> int:
     for flag in ("decode_calibration", "link_bytes_per_s", "link_capacity_bytes_per_s",
                  "target_rps", "decode_prices", "decode_weights", "decode_kv", "decode_experts",
                  "link_overhead_us", "kv_relayout", "kv_layerwise", "decode_engine",
-                 "available", "decode_available"):  # fmt: skip
+                 "available", "decode_available", "decode_prefix_cache_tier"):  # fmt: skip
         if getattr(args, flag):
             print(f"lamport pd: --{flag.replace('_', '-')} needs --decode-machine",
                   file=sys.stderr)  # fmt: skip
@@ -1720,7 +2068,8 @@ def _pd(args: argparse.Namespace) -> int:
             formats=formats, chunk=args.chunk, budget=args.budget,
             max_model_len=args.max_model_len, engines=args.engine or (),
             simulate_requests=args.simulate, calibration=args.calibration,
-            speculative=args.speculative,
+            speculative=args.speculative, prefix_cache=not args.no_prefix_cache,
+            prefix_cache_tier=args.prefix_cache_tier,
         )  # fmt: skip
         if args.tail and args.deployment:
             raise ValueError("--deployment records the mean-target layout; drop --tail")
@@ -1829,6 +2178,27 @@ def _add_afd_parser(sub: Any) -> None:
         "roles, each half's plan, the activations links), when the verdict is to disaggregate",
     )
     p.set_defaults(func=_afd)
+
+
+def _add_request_args(p: argparse.ArgumentParser) -> None:
+    """``pd``'s options on the workload's requests: their length cap and prefix reuse."""
+    p.add_argument("--max-model-len", type=int, help="drop requests longer than this")
+    p.add_argument(
+        "--no-prefix-cache",
+        action="store_true",
+        help="ignore the workload's prefix_cache (engines run with prefix caching off)",
+    )
+    p.add_argument(
+        "--prefix-cache-tier",
+        metavar="TIER",
+        help="extend the prefix cache into this lower tier of --machine (e.g. host), as KV "
+        "offloading does; hits from it wait for their KV to be read back",
+    )
+    p.add_argument(
+        "--decode-prefix-cache-tier",
+        metavar="TIER",
+        help="the same for --decode-machine (e.g. ddr on SN40L)",
+    )
 
 
 def _add_mix_args(p: argparse.ArgumentParser, *, sizes: bool) -> None:
@@ -1985,7 +2355,7 @@ def _add_pd_parser(sub: Any) -> None:
         default=2048,
         help="colocated token budget per step (vLLM max-num-batched-tokens)",
     )
-    p.add_argument("--max-model-len", type=int, help="drop requests longer than this")
+    _add_request_args(p)
     _add_mix_args(p, sizes=True)
     p.add_argument(
         "--simulate",
@@ -2012,7 +2382,8 @@ def _add_pd_parser(sub: Any) -> None:
     t.add_argument("--warmup", type=float, default=0.1, help="share of each run dropped")
     t.add_argument("--iterations", type=int, default=6, help="bisection steps on the rate")
     t.add_argument("--candidates", type=int, default=2,
-                   help="best analytic layouts of each kind to check")  # fmt: skip
+                   help="best analytic layouts of each kind to check; with "
+                        "--deployment-graph, re-solves to certify beside the answer")  # fmt: skip
     t.add_argument(
         "--cv",
         type=float,
@@ -2207,6 +2578,12 @@ def _add_plan_parser(sub: Any) -> None:
         "'public[:engine]' for the shipped public calibration of this machine",
     )
     p.add_argument(
+        "--engine-calibration",
+        action="append",
+        metavar="ENGINE=FILE",
+        help="with multiple --engine options: calibration file for one engine (repeatable)",
+    )
+    p.add_argument(
         "--kv-probability",
         type=float,
         help="with --workload: size KV so a batch of independent requests fits on a step with "
@@ -2216,7 +2593,7 @@ def _add_plan_parser(sub: Any) -> None:
         "--engine",
         action="append",
         choices=["vllm", "sglang"],
-        help="also write launch settings for this engine (repeatable): <output>.<engine>.json",
+        help="plan for this engine (repeatable); multiple engines are compared independently",
     )
     p.add_argument(
         "--knob",
@@ -2356,12 +2733,24 @@ def _add_vendor_parser(sub: Any) -> None:
     )
     v.add_argument("directory", help="where to create it (not inside the public repository)")
     v.add_argument("--name", required=True, help="vendor or machine name, e.g. acme-x1")
-    v.add_argument("--from", dest="template", help="machine file to start from (copied, renamed)")
+    v.add_argument("--from", dest="template",
+                   help="machine file to start from (copied, renamed); without it, the "
+                   "'lamport schema --draft' draft is written")  # fmt: skip
     v.set_defaults(func=_vendor_init)
 
 
 def _add_schema_parser(sub: Any) -> None:
-    p = sub.add_parser("schema", help="print the machine file JSON Schema")
+    p = sub.add_parser(
+        "schema",
+        help="print the machine file JSON Schema, or with --draft a draft machine file",
+    )
+    p.add_argument(
+        "--draft",
+        action="store_true",
+        help="print a draft machine file instead: every schema field, required ones empty, "
+        "optional ones commented out, a source on every block with figures, and no figures",
+    )
+    p.add_argument("--name", help="with --draft: the machine name to fill in, e.g. acme-x1")
     p.set_defaults(func=_schema)
 
 
@@ -2476,7 +2865,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = parser.parse_args(argv)
     if extra:
         args.extra = extra
-    if public.is_public(getattr(args, "calibration", None)):
+    engine_comparison = (
+        args.command == "plan"
+        and len(set(getattr(args, "engine", None) or [])) > 1
+        and (
+            getattr(args, "calibration", None) == "public"
+            or getattr(args, "engine_calibration", None)
+        )
+    )
+    if public.is_public(getattr(args, "calibration", None)) and not engine_comparison:
         _resolve_public(args)
     _resolve_role_calibrations(args)
     _warn_leaks(args)

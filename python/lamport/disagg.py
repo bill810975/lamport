@@ -20,14 +20,23 @@ Everything is costed with Lamport's own model; the queueing is analytic, not sim
 * **KV transfer**: the prompt's KV (and a linear-attention model's recurrent state) crosses
   from the prefill to the decode instance over the slowest link that spans the machine, in
   parallel over ``min(p, d)`` devices; not overlapped with prefill (conservative).
-* **Colocated** (``d`` devices, ``N/d`` instances, batch ``b`` as above), queued the same way:
-  chunked prefill is a server whose service time ``S_c(L)`` is the sum of the mixed steps that
-  carry the prompt in chunks of the engine's token budget beside the ``b`` decodes. At prefill
-  utilisation ``rho`` a share ``rho`` of time runs mixed steps (``T_mix``, mean over chunks) and the
-  rest pure decode steps (``T_dec``), so TPOT ``= 1 / (rho/T_mix + (1 - rho)/T_dec)``; TTFT
-  has the M/G/1 wait above; and the batch must hold ``lambda·E[output]·TPOT`` requests (Little's
-  law). All three tighten as ``rho`` grows; the largest feasible ``rho`` (bisection) gives
-  ``lambda = rho / E[S_c]``.
+* **Colocated** (``d`` devices, ``N/d`` instances, ``b`` batch slots as above; decision 0021):
+  chunked prefill beside the decodes. At arrival rate ``lambda``, ``n = lambda·E[output]·TPOT``
+  requests decode on average (Little's law), and every step is priced at that batch, not at
+  ``b`` (``n`` is solved as a fixed point). Prompts pack into each step's token budget: a prompt
+  costs its own prefill work plus its tokens' share of the step's fixed cost, and TPOT is the
+  pure decode step stretched by the share of time prefill work takes. A request holds its slot
+  while it prefills and decodes; with ``b`` slots it may wait for one (M/G/c, Erlang C), and
+  TTFT adds the larger of that wait and the prefill queue's M/G/1 wait to its own prefill. The
+  largest ``lambda`` meeting both targets (bisection) is the instance's rate.
+
+* **Prefix cache** (a workload's ``prefix_cache``, decision 0019): a prompt's cached prefix is
+  not prefilled; its suffix is, attending to the cached context. The share cached comes from the
+  workload's curve at the instance's cache: its free KV beside its batch, in seconds of the
+  prompt tokens it serves (``prefix.py``). That falls as the instance serves more, so each
+  instance's rate and its hit rate are solved together (``prefix.solve_rate``). A prefill
+  instance's hit rate is taken at the most it could serve alone (no hand-off), a lower bound
+  on the hit rate it gets at its planned load. The KV handed to decode is the whole prompt's.
 
 Pool sizes are searched over every ``(prefill instances x p, decode instances x d)`` that fits.
 The answer is "disaggregate" only when it beats the best colocated layout by more than the
@@ -36,6 +45,7 @@ model's tie band (10%).
 
 from __future__ import annotations
 
+import bisect
 import copy
 import dataclasses
 import json
@@ -45,7 +55,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from lamport import _core, bench, energy, machine, planner
+from lamport import _core, bench, energy, machine, planner, prefix
 from lamport.simulate import Wire
 from lamport.speculative import Speculative
 
@@ -53,6 +63,9 @@ TIE_BAND = 0.10
 PORTS = {"prefill": 8100, "decode": 8200}  # HTTP ports of replica 0 per pool (vLLM's docs)
 ROUTER_PORT = 8000
 QUANTILES = 64
+# Prefill times with a cached prefix are computed at this many shares of the prompt and
+# interpolated linearly between them (the time is smooth in the share; see decision 0019).
+CACHE_GRID = 16
 
 
 @dataclass(frozen=True)
@@ -66,11 +79,13 @@ class Handoff:
 
 @dataclass(frozen=True)
 class Lengths:
-    """Prompt lengths at equal-mass quantiles, and mean prompt and output lengths."""
+    """Prompt lengths at equal-mass quantiles, mean prompt and output lengths, and the mean
+    square of output lengths (for the spread of slot holding times)."""
 
     prompts: list[float]
     prompt_mean: float
     output_mean: float
+    output_m2: float = 0.0
 
 
 def lengths(workload: str | Path, max_model_len: int | None, seed: int = 0) -> Lengths:
@@ -79,14 +94,18 @@ def lengths(workload: str | Path, max_model_len: int | None, seed: int = 0) -> L
     ps = sorted(float(r.prompt_tokens) for r in reqs)
     k = len(ps) // QUANTILES
     grid = [sum(ps[i * k : (i + 1) * k]) / k for i in range(QUANTILES)]
-    return Lengths(grid, sum(ps) / len(ps), sum(r.output_tokens for r in reqs) / len(reqs))
+    outs = [float(r.output_tokens) for r in reqs]
+    return Lengths(grid, sum(ps) / len(ps), sum(outs) / len(outs),
+                   sum(x * x for x in outs) / len(outs))  # fmt: skip
 
 
-def _step(cm: Any, plan: dict[str, Any], state: dict[str, Any]) -> float:
+def _wall(cm: Any, plan: dict[str, Any], state: dict[str, Any]) -> tuple[float, float]:
+    """One step's wall time and the tokens each decode accepts in it (#327)."""
     r = json.loads(cm.step(json.dumps(plan), json.dumps(state)))
     if not r["feasible"]:
-        return math.inf
-    return float(r["tpot"])
+        return math.inf, 1.0
+    tps = float(r["tokens_per_step"])
+    return float(r["tpot"]) * tps, tps
 
 
 def prefill_time(
@@ -97,26 +116,50 @@ def prefill_time(
     state: dict[str, Any] | None = None,
     *,
     images: float = 0.0,
+    cached: int = 0,
 ) -> tuple[float, int]:
     """Seconds and steps to prefill ``prompt`` tokens in chunks of ``chunk`` beside the decodes
     of ``state`` (one token of context alone if ``None``); ``images`` are encoded with the first
-    chunk (vision-language models)."""
+    chunk (vision-language models). Each step counts its wall time: with speculating decodes
+    beside the chunk, that is the time per token times the tokens they accept (#327). The first
+    ``cached`` tokens come from the prefix cache: only the rest is prefilled, attending to them
+    (a prompt with a cached prefix has its images' tokens cached with it)."""
     base = state or {"contexts": [1.0]}
-    t, steps, done, total = 0.0, 0, 0, max(1, round(prompt))
+    total = max(1, round(prompt))
+    t, steps, done = 0.0, 0, max(0, min(cached, total - 1))
     while done < total:
         n = min(chunk, total - done)
         st = {**base, "prefill_tokens": n, "prefill_context": done}
         if done == 0 and images:
             st["prefill_images"] = images
-        t += _step(cm, plan, st)
+        t += _wall(cm, plan, st)[0]
         steps += 1
         done += n
     return t, steps
 
 
+def _mean(xs: Sequence[float]) -> float:
+    return sum(xs) / len(xs) if xs else 0.0
+
+
 def mg1_wait(rho: float, es: float, es2: float) -> float:
     """Mean wait in an M/G/1 queue (Pollaczek-Khinchine) at utilisation ``rho``."""
     return math.inf if rho >= 1 else rho * es2 / (2 * es * (1 - rho))
+
+
+def slot_wait(slots: int, load: float, hold: float, cs2: float) -> float:
+    """Mean wait for one of ``slots`` batch slots: M/G/c by Allen-Cunneen, Erlang C at offered
+    ``load`` (slots busy on average) times ``(1 + cs2) / 2``, with Poisson arrivals, mean holding
+    time ``hold`` seconds and holding times' squared coefficient of variation ``cs2``."""
+    if load <= 0:
+        return 0.0
+    if load >= slots:
+        return math.inf
+    blocked = 1.0  # Erlang B, by its recursion over the slots
+    for k in range(1, slots + 1):
+        blocked = load * blocked / (k + load * blocked)
+    waits = slots * blocked / (slots - load * (1 - blocked))  # Erlang C
+    return waits * hold / (slots - load) * (1 + cs2) / 2
 
 
 @dataclass(frozen=True)
@@ -130,6 +173,22 @@ class Pool:
     tpot_s: float | None = None
     detail: str = ""
     batch: int | None = None  # decode/colocated: the decode batch the plan was searched for
+
+
+@dataclass(frozen=True)
+class _Rate:
+    rate: float
+
+
+@dataclass(frozen=True)
+class CacheTiers:
+    """An instance's prefix cache: tokens in its KV tier (``fast``) and in the lower tier
+    (``slow``), one token's KV bytes per device, and the lower tier's read rate per device."""
+
+    fast: float
+    slow: float
+    bytes_per_token: float
+    read_bytes_per_s: float
 
 
 @dataclass(frozen=True)
@@ -172,6 +231,8 @@ class Sizer:
         kv_conversion: Callable[[float, int], float] | None = None,
         handoff: Handoff | None = None,
         speculative: Speculative | None = None,
+        prefix_cache: bool = True,
+        prefix_cache_tier: str | None = None,
     ) -> None:
         """``calibration``: a ``calib-v1`` file for ``machine_path``; every cost model the
         sizing uses (pools, prefill and decode times, the simulator) is then calibrated.
@@ -181,7 +242,11 @@ class Sizer:
         decode instances' format on ``d`` devices, when the two formats differ. ``handoff``:
         connector overhead, re-blocking and layer-wise overlap (decode on another machine).
         ``speculative``: decode and colocated steps speculate (draft length and acceptance in
-        their state, the draft model or MTP layers costed and placed); prefill steps don't."""
+        their state, the draft model or MTP layers costed and placed); prefill steps don't.
+        ``prefix_cache``: use the workload's ``prefix_cache`` (False: engines run without one).
+        ``prefix_cache_tier``: a lower tier of the machine (host DRAM, DDR) that extends the prefix
+        cache past the KV tier, as KV offloading does (vLLM's offloading connector, LMCache,
+        SGLang HiCache); hits from it wait for their KV to be read back (#337)."""
         self.model, self.machine_path, self.workload = model, machine_path, workload
         self.calibration = None if calibration is None else str(calibration)
         self.speculative = speculative
@@ -210,7 +275,8 @@ class Sizer:
         # from the target, which is reported as given.
         self.ttft_charge: float = 0.0
         self._pre_times: dict[int, list[float]] = {}
-        self._coloc_runs: dict[tuple[int, int], list[tuple[float, int]]] = {}
+        self._coloc_runs: dict[tuple[int, int, int], list[tuple[float, int, float]]] = {}
+        self._coloc_dec: dict[tuple[int, int, int], tuple[float, float]] = {}
         self.tpot: float | None = tpot_target_s or ws["tpot_target_s"]
         self.base = formats or {"weight_format": "bf16", "kv_format": "bf16"}
         self.chunk, self.budget, self.mode = chunk, budget, mode
@@ -220,8 +286,18 @@ class Sizer:
         self.kv_conversion = kv_conversion
         self.handoff = handoff or Handoff()
         self.len = lengths(workload, max_model_len)
+        self.prefix = prefix.PrefixCache.from_workload(w) if prefix_cache else None
+        # Prefill runs with a cached prefix, per (instance key, prompt quantile, grid share);
+        # and per instance key (role, devices, batch) its cache in tokens and solved size.
+        self._grid: dict[tuple[Any, int, int], tuple[float, int]] = {}
+        self.cache: dict[tuple[str, int, int], tuple[float, float]] = {}
+        self._pre_budget: dict[int, float] = {}
         self.m = machine.load(machine_path).data
         self.n = int(self.m["device_count"])
+        self.cache_tier = self._check_cache_tier(prefix_cache_tier)
+        # Per instance key: its cache in the KV tier and the lower tier, tokens.
+        self.tiers: dict[tuple[str, int, int], CacheTiers] = {}
+        self._restore: dict[int, float] = {}  # prefill instance size: mean restore, seconds
         _, summary = _core.model_spec(str(planner._config_path(model)))
         size = {"bf16": 2.0, "fp16": 2.0, "fp8": 1.0, "fp32": 4.0}
         kvb = size.get(self.base.get("kv_format", "bf16"), 2.0)
@@ -342,27 +418,241 @@ class Sizer:
                 best = Pool(d, _split(r), rate, tpot_s=tpot, detail=f"batch {b}", batch=b)
         return best
 
+    def _check_cache_tier(self, name: str | None) -> tuple[str, float] | None:
+        """``prefix_cache_tier`` as ``(tier, read bytes/s per device)``, checked against the
+        machine file: the tier must exist and hold KV. None without one."""
+        if name is None:
+            return None
+        if self.prefix is not None and self.prefix.fixed:
+            raise ValueError(
+                "prefix_cache_tier needs a measured prefix_cache curve: a "
+                "fixed hit_rate doesn't say which hits a smaller cache keeps"
+            )
+        dev = self.m["device"]
+        tier = next((t for t in dev["tiers"] if t["name"] == name), None)
+        if tier is None:
+            have = ", ".join(t["name"] for t in dev["tiers"])
+            raise ValueError(f"no tier {name!r} on {self.m['name']} (tiers: {have})")
+        if "kv" not in tier.get("uses", []):
+            raise ValueError(f"tier {name!r} on {self.m['name']} doesn't hold KV (uses: "
+                             f"{', '.join(tier.get('uses', []))})")  # fmt: skip
+        path = next(q for q in dev["paths"] if q["id"] == tier["path"])
+        return name, float(_core.parse_quantity("bytes_per_s", str(path["read_bytes_per_s"])))
+
+    def cache_capacity(self, plan: dict[str, Any], state: dict[str, Any]) -> CacheTiers:
+        """The prefix cache an instance of ``plan`` keeps beside ``state``: the free bytes of
+        its KV tier on its fullest device, over the bytes one token of a request's KV takes
+        there, times its DP ranks (each keeps its own cache); and the same on the lower tier
+        (``prefix_cache_tier``), whose hits are read back at its path's rate. 0 when the state
+        alone doesn't fit."""
+        pj = json.dumps(plan)
+        base = json.loads(self.cm.step(pj, json.dumps(state)))
+        none = CacheTiers(0.0, 0.0, 0.0, math.inf)
+        if not base["feasible"]:
+            return none
+        n = max(1.0, float(round(self.len.prompt_mean)))
+        one = json.loads(self.cm.step(pj, json.dumps({"contexts": [1.0]})))
+        big = json.loads(self.cm.step(pj, json.dumps({"contexts": [1.0 + n]})))
+        grow = {t: big["capacity_used"][t] - one["capacity_used"][t] for t in big["capacity_used"]}
+        tier = max(grow, key=lambda t: grow[t])
+        if grow[tier] <= 0:
+            return none
+        per_token = grow[tier] / n  # bytes of one token's KV on one device
+        ranks = int(plan.get("dp", 1))
+
+        def tokens(t: str) -> float:
+            free = base["capacity_limit"][t] - base["capacity_used"][t]
+            return float(max(0.0, free) / per_token * ranks)
+
+        low = 0.0
+        bw = math.inf
+        if self.cache_tier is not None and self.cache_tier[0] != tier:
+            # (A plan that keeps its KV in that tier already caches there: nothing to add.)
+            name, bw = self.cache_tier
+            low = tokens(name)
+        return CacheTiers(tokens(tier), low, per_token, bw)
+
+    def cache_tokens(self, plan: dict[str, Any], state: dict[str, Any]) -> float:
+        """Prompt tokens an instance of ``plan`` keeps in its prefix cache beside ``state``,
+        over every tier it uses (:meth:`cache_capacity`)."""
+        c = self.cache_capacity(plan, state)
+        return c.fast + c.slow
+
+    def restore_s(self, tiers: CacheTiers, seconds: float) -> list[float]:
+        """Seconds each prompt quantile waits for its cached KV from the lower tier, with a
+        cache of ``seconds`` over both tiers. An LRU cache is a stack, so the KV tier holds
+        exactly what a cache of its own size would: the hits beyond that share come from the
+        lower tier, read back over its path on every device of the instance at once."""
+        xs = self.len.prompts
+        if self.prefix is None or tiers.slow <= 0 or not math.isfinite(seconds):
+            return [0.0] * len(xs)
+        fast_s = seconds * tiers.fast / (tiers.fast + tiers.slow)
+        q = len(xs)
+        out = []
+        for i, x in enumerate(xs):
+            u = (i + 0.5) / q
+            slow = (prefix.cached_tokens(x, self.prefix.share(u, seconds))
+                    - prefix.cached_tokens(x, self.prefix.share(u, fast_s)))  # fmt: skip
+            out.append(max(0, slow) * tiers.bytes_per_token / tiers.read_bytes_per_s)
+        return out
+
+    def _grid_run(self, key: Any, plan: dict[str, Any], room: int, state: dict[str, Any] | None,
+                  *, i: int, j: int) -> tuple[float, int]:  # fmt: skip
+        k = (key, i, j)
+        if k not in self._grid:
+            x = self.len.prompts[i]
+            c = prefix.cached_tokens(x, j / CACHE_GRID)
+            self._grid[k] = prefill_time(self.cm, plan, x, room, state, images=self.images,
+                                         cached=c)  # fmt: skip
+        return self._grid[k]
+
+    def cached_runs(self, key: Any, plan: dict[str, Any], room: int, state: dict[str, Any] | None,
+                    seconds: float) -> list[tuple[float, float]]:  # fmt: skip
+        """Prefill seconds and steps of each prompt quantile with a cache of ``seconds``: the
+        share cached from the workload's curve, the run interpolated between the nearest of
+        ``CACHE_GRID`` shares (computed once per ``key``)."""
+        assert self.prefix is not None
+        out: list[tuple[float, float]] = []
+        for i, h in enumerate(self.prefix.shares(len(self.len.prompts), seconds)):
+            g = h * CACHE_GRID
+            j = min(int(g), CACHE_GRID)
+            f = g - j
+            a = self._grid_run(key, plan, room, state, i=i, j=j)
+            if f <= 1e-12:
+                out.append((a[0], float(a[1])))
+                continue
+            b = self._grid_run(key, plan, room, state, i=i, j=j + 1)
+            out.append((a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f))
+        return out
+
+    def hit_share(self, seconds: float) -> float:
+        """The share of the workload's prompt tokens a cache of ``seconds`` serves."""
+        if self.prefix is None:
+            return 0.0
+        xs = self.len.prompts
+        hs = self.prefix.shares(len(xs), seconds)
+        return sum(prefix.cached_tokens(x, h) for x, h in zip(xs, hs, strict=True)) / sum(xs)
+
+    def prefix_fn(self, key: tuple[str, int, int],
+                  rate: float | None = None) -> Callable[[int], int] | None:  # fmt: skip
+        """The tokens of a prompt an instance's cache serves, for the simulator: at the size
+        solved for the instance, or at ``rate`` requests/s per instance if given. None
+        without a prefix cache."""
+        if self.prefix is None or key not in self.cache:
+            return None
+        cap, s = self.cache[key]
+        if rate is not None and not self.prefix.fixed:
+            s = cap / (rate * self.len.prompt_mean) if rate > 0 else math.inf
+        cache, sec = self.prefix, s
+        return lambda prompt: prefix.cached_tokens(prompt, cache.share(self.quantile(prompt), sec))
+
+    def restore_fn(self, key: tuple[str, int, int],
+                   rate: float | None = None) -> Callable[[int], float] | None:  # fmt: skip
+        """Seconds a prompt waits for its cached KV from the lower tier, for the simulator, at
+        the same cache size as :meth:`prefix_fn`. None without a lower tier."""
+        tiers = self.tiers.get(key)
+        if self.prefix is None or tiers is None or tiers.slow <= 0 or key not in self.cache:
+            return None
+        cap, s = self.cache[key]
+        if rate is not None:
+            s = cap / (rate * self.len.prompt_mean) if rate > 0 else math.inf
+        cache, sec = self.prefix, s
+        fast_s = sec * tiers.fast / cap
+
+        def wait(prompt: int) -> float:
+            u = self.quantile(prompt)
+            slow = (prefix.cached_tokens(prompt, cache.share(u, sec))
+                    - prefix.cached_tokens(prompt, cache.share(u, fast_s)))  # fmt: skip
+            return max(0, slow) * tiers.bytes_per_token / tiers.read_bytes_per_s
+
+        return wait
+
+    def quantile(self, prompt: float) -> float:
+        """A prompt length's quantile in the workload's lengths, from their equal-mass
+        quantiles (in ``[0, 1)``)."""
+        grid = self.len.prompts
+        return min(1.0 - 1e-12, bisect.bisect_left(grid, prompt) / len(grid))
+
+    def _prefill_capacity(self, times: Sequence[float], restore: float = 0.0) -> Any:
+        """The most requests/s one prefill instance with these prefill times serves within
+        the TTFT budget alone (no hand-off), each request first waiting ``restore`` seconds
+        for its KV from the lower tier, as an object with ``rate``; None if none."""
+        es = sum(times) / len(times)
+        es2 = sum(x * x for x in times) / len(times)
+        slack = self.ttft_budget - es - restore
+        if not math.isfinite(es) or slack <= 0:
+            return None
+        rho = slack / (slack + es2 / (2 * es))
+        return _Rate(rho / es)
+
+    def _prefill_times(self, p: int, plan: dict[str, Any]) -> list[float]:
+        if self.prefix is None:
+            if p not in self._pre_times:
+                self._pre_times[p] = [
+                    prefill_time(self.cm, plan, x, self.chunk, images=self.images)[0]
+                    for x in self.len.prompts
+                ]
+            return self._pre_times[p]
+        if p in self._pre_times and self._pre_budget.get(p) == self.ttft_budget:
+            return self._pre_times[p]
+        key = ("prefill", p, 0)
+        tiers = self.cache_capacity(plan, {"contexts": [float(self.len.prompt_mean)]})
+        cap = tiers.fast + tiers.slow
+
+        def at(sec: float) -> Any:
+            times = [t for t, _ in self.cached_runs(key, plan, self.chunk, None, sec)]
+            return self._prefill_capacity(times, _mean(self.restore_s(tiers, sec)))
+
+        _, sec = prefix.solve_rate(cap, self.len.prompt_mean, at, self.prefix)
+        self.cache[key], self.tiers[key] = (cap, sec), tiers
+        self._pre_times[p] = [t for t, _ in self.cached_runs(key, plan, self.chunk, None, sec)]
+        self._restore[p] = _mean(self.restore_s(tiers, sec))
+        self._pre_budget[p] = self.ttft_budget
+        return self._pre_times[p]
+
+    def restore_mean(self, p: int) -> float:
+        """Mean seconds a request to a ``p``-device prefill instance waits for its cached KV
+        from the lower tier (0 without one; call ``prefill_pool`` first)."""
+        return self._restore.get(p, 0.0)
+
+    def prefix_assumptions(self) -> dict[str, Any]:
+        """What a plan with a prefix cache assumes, for its record (empty without one)."""
+        if self.prefix is None:
+            return {}
+        what = (f"a fixed {self.prefix.hit_rate:.0%} of each prompt" if self.prefix.fixed else
+                "the workload's LRU curve at each instance's free KV over the prompt tokens "
+                "it serves")  # fmt: skip
+        return {"prefix_cache": {
+            "hit": what, "source": self.prefix.source,
+            "router": "prefix-aware (sessions stay on the instance that holds their prefix)",
+            "handoff": "the whole prompt's KV goes to decode",
+        }}  # fmt: skip
+
+    def _cache_detail(self, key: tuple[str, int, int]) -> str:
+        if self.prefix is None or key not in self.cache:
+            return ""
+        cap, sec = self.cache[key]
+        out = f", prefix cache {cap / 1e6:.2f}M tokens, hit {self.hit_share(sec):.0%}"
+        tiers = self.tiers.get(key)
+        if tiers is not None and tiers.slow > 0 and self.cache_tier is not None:
+            restore = _mean(self.restore_s(tiers, sec))
+            out += (f" ({tiers.slow / cap:.0%} of it in {self.cache_tier[0]}, mean restore "
+                    f"{restore * 1e3:.1f} ms)")  # fmt: skip
+        return out
+
     def prefill_pool(self, p: int, d: int) -> Pool | None:
         """A prefill instance on ``p`` devices feeding decode instances of ``d`` devices."""
         got = self.prefill_plan(p)
         if got is None:
             return None
         r, plan = got
-        if p not in self._pre_times:
-            self._pre_times[p] = [
-                prefill_time(self.cm, plan, x, self.chunk, images=self.images)[0]
-                for x in self.len.prompts
-            ]
-        s = self._pre_times[p]
+        s = self._prefill_times(p, plan)
         es, es2 = sum(s) / len(s), sum(x * x for x in s) / len(s)
         if not math.isfinite(es):
             return None
-        if self.handoff.layerwise:  # exposure depends on each prompt's own prefill time
-            xs = [self.transfer_s(x, p, d, t) for x, t in zip(self.len.prompts, s, strict=True)]
-            xfer = sum(xs) / len(xs)
-        else:
-            xfer = self.transfer_s(self.len.prompt_mean, p, d)
-        slack = self.ttft_budget - es - xfer
+        xfer = self.handoff_mean_s(p, d)
+        restore = self.restore_mean(p)
+        slack = self.ttft_budget - es - xfer - restore
         if slack <= 0:
             return None
         rho = slack / (slack + es2 / (2 * es))
@@ -371,10 +661,30 @@ class Sizer:
             p,
             _split(r),
             rho / es,
-            ttft_s=es + wait + xfer,
+            ttft_s=es + wait + xfer + restore,
             detail=f"utilisation {rho:.2f}, mean prefill {es * 1e3:.1f} ms, "
-            f"KV transfer {xfer * 1e3:.1f} ms",
+            f"KV transfer {xfer * 1e3:.1f} ms" + self._cache_detail(("prefill", p, 0)),
         )
+
+    def prefill_moments(self, p: int) -> tuple[float, float]:
+        """Mean and mean square of the workload's prefill times on ``p`` devices (call
+        ``prefill_pool`` first)."""
+        s = self._pre_times[p]
+        return sum(s) / len(s), sum(x * x for x in s) / len(s)
+
+    def handoff_mean_s(self, p: int, d: int) -> float:
+        """Mean hand-off time alone, from a ``p``-device prefill instance to a ``d``-device
+        decode instance (layer-wise overlap uses each prompt's own prefill time)."""
+        if self.handoff.layerwise:
+            s = self._pre_times[p]
+            xs = [self.transfer_s(x, p, d, t) for x, t in zip(self.len.prompts, s, strict=True)]
+            return sum(xs) / len(xs)
+        return self.transfer_s(self.len.prompt_mean, p, d)
+
+    def handoff_bytes(self) -> tuple[float, float]:
+        """Mean and mean square of the bytes one request's hand-off sends."""
+        bs = [x * self.kv_bytes_per_token + self.state_bytes for x in self.len.prompts]
+        return sum(bs) / len(bs), sum(b * b for b in bs) / len(bs)
 
     def colocated(self, d: int) -> Layout | None:
         """``N/d`` colocated instances at their best batch and prefill load meeting both
@@ -385,54 +695,180 @@ class Sizer:
             if got is None:
                 continue
             r, plan = got
-            st_b = self.batch_state(b)
-            t_dec = _step(self.cm, plan, st_b)
-            room = max(1, self.budget - b)
-            if (d, b) not in self._coloc_runs:
-                self._coloc_runs[(d, b)] = [
-                    prefill_time(self.cm, plan, x, room, st_b, images=self.images)
-                    for x in self.len.prompts]  # fmt: skip
-            runs = self._coloc_runs[(d, b)]
-            s_c = [t for t, _ in runs]
-            es, es2 = sum(s_c) / len(s_c), sum(x * x for x in s_c) / len(s_c)
-            t_mix = sum(s_c) / sum(n for _, n in runs)
-            if not (math.isfinite(es) and math.isfinite(t_dec)):
-                continue
+            if self.prefix is None:
 
-            def tpot(rho: float, t_mix: float = t_mix, t_dec: float = t_dec) -> float:
-                return 1.0 / (rho / t_mix + (1 - rho) / t_dec)
+                def runs(k: int, plan: dict[str, Any] = plan,
+                         b: int = b) -> list[tuple[float, int, float]]:  # fmt: skip
+                    if (d, b, k) not in self._coloc_runs:
+                        self._coloc_runs[(d, b, k)] = [
+                            (*prefill_time(self.cm, plan, x, max(1, self.budget - k),
+                                           self.batch_state(k), images=self.images),
+                             float(max(1, round(x))))
+                            for x in self.len.prompts]  # fmt: skip
+                    return self._coloc_runs[(d, b, k)]
 
-            def ok(rho: float, es: float = es, es2: float = es2, b: int = b) -> bool:
-                t = tpot(rho)
-                return (
-                    es + mg1_wait(rho, es, es2) <= self.ttft_budget
-                    and (self.tpot is None or t <= self.tpot)
-                    and rho / es * self.len.output_mean * t <= b
-                )
-
-            if not ok(1e-9):
-                continue
-            lo, hi = 1e-9, 1.0 - 1e-9
-            for _ in range(60):
-                mid = (lo + hi) / 2
-                lo, hi = (mid, hi) if ok(mid) else (lo, mid)
-            rho = lo
-            rate = rho / es
-            if best is None or rate > best.rate:
-                best = Pool(
-                    d,
-                    _split(r),
-                    rate,
-                    batch=b,
-                    ttft_s=es + mg1_wait(rho, es, es2),
-                    tpot_s=tpot(rho),
-                    detail=f"batch {b}, prefill utilisation {rho:.2f}, mixed step "
-                    f"{t_mix * 1e3:.1f} ms, decode step {t_dec * 1e3:.1f} ms",
-                )
+                pool = self._coloc_pool(d, b, r, runs, self._coloc_step(d, b, plan))
+            else:
+                pool = self._coloc_cached(d, b, got)
+            if pool is not None and (best is None or pool.rate > best.rate):
+                best = pool
         if best is None:
             return None
         k = self.n // d
         return Layout("colocated", k * best.rate, k * d, {"colocated": k}, {"colocated": best})
+
+    def _coloc_step(self, d: int, b: int,
+                    plan: dict[str, Any]) -> Callable[[int], tuple[float, float]]:  # fmt: skip
+        """A colocated instance's pure decode step with ``k`` requests decoding, on its plan for
+        batch ``b``: seconds per output token, and the tokens each decode accepts per step."""
+
+        def step(k: int) -> tuple[float, float]:
+            if (d, b, k) not in self._coloc_dec:
+                t, tps = _wall(self.cm, plan, self.batch_state(k))
+                self._coloc_dec[(d, b, k)] = (t / tps, tps)
+            return self._coloc_dec[(d, b, k)]
+
+        return step
+
+    def _coloc_cached(self, d: int, b: int,
+                      got: tuple[dict[str, Any], dict[str, Any]]) -> Pool | None:  # fmt: skip
+        """:meth:`_coloc_pool` with the workload's prefix cache: the instance's rate and its
+        cache solved together (``prefix.solve_rate``). The cache is the free KV beside the full
+        batch ``b``, a lower bound when fewer requests decode."""
+        assert self.prefix is not None
+        r, plan = got
+        key = ("colocated", d, b)
+        tiers = self.cache_capacity(plan, self.batch_state(b))
+        cap = tiers.fast + tiers.slow
+        step = self._coloc_step(d, b, plan)
+
+        def at(sec: float) -> Pool | None:
+            assert self.prefix is not None
+            xs = self.len.prompts
+            todo = [float(max(1, round(x)) - min(prefix.cached_tokens(x, h), max(1, round(x)) - 1))
+                    for x, h in zip(xs, self.prefix.shares(len(xs), sec), strict=True)]  # fmt: skip
+
+            def runs(k: int) -> list[tuple[float, float, float]]:
+                got = self.cached_runs((*key, k), plan, max(1, self.budget - k),
+                                       self.batch_state(k), sec)  # fmt: skip
+                return [(t, n, x) for (t, n), x in zip(got, todo, strict=True)]
+
+            return self._coloc_pool(d, b, r, runs, step, restore=_mean(self.restore_s(tiers, sec)))
+
+        got_pool, sec = prefix.solve_rate(cap, self.len.prompt_mean, at, self.prefix)
+        self.cache[key], self.tiers[key] = (cap, sec), tiers
+        pool: Pool | None = got_pool
+        if pool is None:
+            return None
+        return dataclasses.replace(pool, detail=pool.detail + self._cache_detail(key))
+
+    def _coloc_pool(self, d: int, b: int, r: dict[str, Any],
+                    runs: Callable[[int], Sequence[tuple[float, float, float]]],
+                    step: Callable[[int], tuple[float, float]], *,
+                    restore: float = 0.0) -> Pool | None:  # fmt: skip
+        """One colocated instance with ``b`` batch slots at the largest arrival rate meeting both
+        targets (#357). ``runs(k)`` gives each prompt's prefill seconds and steps beside ``k``
+        decodes, ``step(k)`` the pure decode step's seconds per output token and tokens per step;
+        each request first waits ``restore`` seconds for its KV from the lower tier.
+
+        At arrival rate ``lam``, ``n`` requests decode on average (Little's law: ``n = lam ·
+        E[output] · TPOT``), and every step is priced at that batch, not at ``b``: TPOT and the
+        prefill service time ``S_c`` follow ``n``, which follows TPOT, so ``n`` is the least fixed
+        point in ``[0, b]`` (steps interpolated linearly between powers of two up to ``b``).
+        Prompts pack into each step's token budget, so a prompt's ``S_c`` is its own prefill work
+        plus its tokens' share of the step's fixed cost (weights and decodes), and TPOT is the
+        pure decode step stretched by the share of time prefill work takes. A request holds its
+        slot while it prefills and decodes, ``E[S_c] + E[output] · TPOT`` seconds; with ``b``
+        slots it waits for one as in an M/G/c queue (:func:`slot_wait`). It then queues for the
+        prefill server only among the admitted, so TTFT takes the larger of the two waits."""
+        ks = sorted({b, *(1 << i for i in range(b.bit_length()) if 1 << i < b)})
+        out, out_m2 = self.len.output_mean, self.len.output_m2
+        memo: dict[int, tuple[float, ...]] = {}
+
+        def grid(k: int) -> tuple[float, ...]:
+            # With ``k`` decoding: mean and mean square of the prefill service time, prefill's
+            # own work per request, the pure decode step (seconds per output token), tokens per
+            # step, and a prompt's mean prefill time alone.
+            if k not in memo:
+                rs = runs(k)
+                t_dec, tps = step(k)
+                room = max(1, self.budget - k)
+                fixed = t_dec * tps  # the step's cost with no prefill: weights and the decodes
+                # Under load the scheduler packs prompts into each step's token budget, so a
+                # prompt is charged its own prefill work plus its tokens' share of the step's
+                # fixed cost, not a whole step per chunk.
+                work = [t - n * fixed for t, n, _ in rs]  # prefill's own share of its steps
+                s_c = [w + x / room * fixed for w, (_, _, x) in zip(work, rs, strict=True)]
+                memo[k] = (sum(s_c) / len(s_c), sum(x * x for x in s_c) / len(s_c),
+                           max(0.0, sum(work) / len(work)), t_dec, tps,
+                           sum(t for t, _, _ in rs) / len(rs))  # fmt: skip
+            return memo[k]
+
+        def at(n: float) -> tuple[float, ...]:
+            if n <= ks[0]:
+                return grid(ks[0])
+            i = bisect.bisect_left(ks, n)
+            lo, hi = ks[i - 1], ks[i]
+            f = (n - lo) / (hi - lo)
+            g0, g1 = grid(lo), grid(hi)
+            return tuple(x + (y - x) * f for x, y in zip(g0, g1, strict=True))
+
+        def tpot(lam: float, n: float) -> float:
+            # Each step gives every decode a token; prefill work takes ``lam · E[work]`` of the
+            # time, so decodes see the pure decode step stretched by the rest.
+            _, _, work, t_dec, _, _ = at(n)
+            busy = lam * work
+            return math.inf if busy >= 1 else t_dec / (1 - busy)
+
+        def decoding(lam: float) -> float | None:
+            """The least ``n`` in ``[0, b]`` with ``n = lam · E[output] · TPOT(n)``; None if
+            the decodes alone would need more than ``b`` slots."""
+            if lam * out * tpot(lam, b) > b:
+                return None
+            lo, hi = 0.0, float(b)
+            for _ in range(40):
+                mid = (lo + hi) / 2
+                lo, hi = (mid, hi) if lam * out * tpot(lam, mid) > mid else (lo, mid)
+            return hi
+
+        def judge(lam: float) -> tuple[bool, float, float, float, float, float]:
+            n = decoding(lam)
+            if n is None:
+                return False, b, math.inf, math.inf, 1.0, math.inf
+            es, es2, _, _, _, alone = at(n)
+            rho, t = lam * es, tpot(lam, n)
+            hold = es + out * t
+            spread = es2 - es * es + max(0.0, out_m2 - out * out) * t * t
+            wait = slot_wait(b, lam * hold, hold, max(0.0, spread) / (hold * hold))
+            # A request waits for a slot, then for the prefill server among the admitted; when
+            # slots bind, few prompts queue behind them, so the larger wait governs.
+            queue = mg1_wait(rho, es, es2)
+            ttft = alone + max(queue, wait) + restore
+            good = ttft <= self.ttft_budget and (self.tpot is None or t <= self.tpot)
+            return good, n, ttft, t, rho, wait
+
+        fast = min(grid(k)[0] for k in ks)
+        if not (math.isfinite(fast) and all(math.isfinite(x) for x in grid(b))):
+            return None
+        lo, hi = 1e-9 / fast, (1.0 - 1e-9) / fast
+        if not judge(lo)[0]:
+            return None
+        for _ in range(60):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if judge(mid)[0] else (lo, mid)
+        _, n, ttft, t, rho, wait = judge(lo)
+        _, _, work, t_dec, tps, _ = at(n)
+        return Pool(
+            d,
+            _split(r),
+            lo,
+            batch=b,
+            ttft_s=ttft,
+            tpot_s=t,
+            detail=f"batch {b} ({n:.1f} decoding on average), prefill utilisation {rho:.2f}, "
+            f"prefill work {lo * work:.0%} of the time, decode step {t_dec * tps * 1e3:.1f} ms"
+            + (f", slot wait {wait * 1e3:.0f} ms" if wait >= 5e-4 else ""),
+        )
 
     def disaggregated(self, p: int, d: int) -> Layout | None:
         dec = self.decode_pool(d)
@@ -500,6 +936,7 @@ class Sizer:
                 "colocated_token_budget": self.budget,
                 "tie_band": TIE_BAND,
                 "queueing": "M/G/1 per prefill instance",
+                **self.prefix_assumptions(),
             },
             "colocated": None if best_c is None else asdict(best_c),
             "disaggregated": None if best_d is None else asdict(best_d),
@@ -668,25 +1105,35 @@ def report(r: dict[str, Any]) -> str:
     return "\n".join(out)
 
 
-def _instances(sizer: Sizer, lay: Layout) -> tuple[list[Any], Callable[[int], float]]:
-    """Simulator instances for a layout, and its KV transfer time per prompt."""
+def _instances(sizer: Sizer, lay: Layout,
+               rate: float | None = None) -> tuple[list[Any], Callable[[int], float]]:  # fmt: skip
+    """Simulator instances for a layout, and its KV transfer time per prompt. ``rate``: the
+    requests/s offered to the layout, which sets each instance's prefix cache in seconds
+    (default: the layout's own rate)."""
     from lamport import simulate  # noqa: PLC0415
 
+    rate = lay.requests_per_s if rate is None else rate
     if lay.kind == "colocated":
         pool = lay.pools["colocated"]
         assert pool.batch is not None
         got = sizer.decode_plan(pool.devices, pool.batch)
         assert got is not None
         pj = json.dumps(got[1])
-        insts = [simulate.Instance("colocated", pj, pool.batch, sizer.budget)
-                 for _ in range(lay.instances["colocated"])]  # fmt: skip
+        k = lay.instances["colocated"]
+        key = ("colocated", pool.devices, pool.batch)
+        fn, rs = sizer.prefix_fn(key, rate / k), sizer.restore_fn(key, rate / k)
+        insts = [simulate.Instance("colocated", pj, pool.batch, sizer.budget, prefix=fn,
+                                   restore=rs) for _ in range(k)]  # fmt: skip
         return insts, lambda _: 0.0
     pre, dec = lay.pools["prefill"], lay.pools["decode"]
     assert dec.batch is not None
     p_plan, d_plan = sizer.prefill_plan(pre.devices), sizer.decode_plan(dec.devices, dec.batch)
     assert p_plan is not None and d_plan is not None
-    insts = [simulate.Instance("prefill", json.dumps(p_plan[1]), 1, sizer.chunk)
-             for _ in range(lay.instances["prefill"])]  # fmt: skip
+    k = lay.instances["prefill"]
+    key = ("prefill", pre.devices, 0)
+    fn, rs = sizer.prefix_fn(key, rate / k), sizer.restore_fn(key, rate / k)
+    insts = [simulate.Instance("prefill", json.dumps(p_plan[1]), 1, sizer.chunk, prefix=fn,
+                               restore=rs) for _ in range(k)]  # fmt: skip
     insts += [simulate.Instance("decode", json.dumps(d_plan[1]), dec.batch, 0)
               for _ in range(lay.instances["decode"])]  # fmt: skip
     return insts, lambda prompt: sizer.transfer_s(prompt, pre.devices, dec.devices)
@@ -703,7 +1150,7 @@ def simulate_layout(
     step_time = simulate.cached(sizer.cm.step_time)
 
     def run(rate: float) -> simulate.SimResult:
-        insts, xfer = _instances(sizer, lay)
+        insts, xfer = _instances(sizer, lay, rate)
         reqs = simulate.arrivals(str(sizer.workload), rate, requests, seed=seed,
                                  max_model_len=sizer.max_model_len,
                                  images=sizer.images)  # fmt: skip
@@ -756,6 +1203,7 @@ class HeteroSizer:
         decode_formats: dict[str, Any] | None = None,
         handoff: Handoff | None = None,
         simulate_requests: int = 0,
+        decode_prefix_cache_tier: str | None = None,
         **kwargs: Any,
     ) -> None:
         """``link``: ``(latency_s, bytes_per_s per device)`` between the machines: a hand-off moves
@@ -766,13 +1214,17 @@ class HeteroSizer:
         are ``Sizer``'s (targets, formats, chunk, budget, ...); ``formats`` is the prefill
         machine's, ``decode_formats`` the decode machine's (default: the same). When the KV
         formats differ, the KV crosses in the prefill format and is converted on the decode
-        machine (``kv_conversion_s``)."""
+        machine (``kv_conversion_s``). ``prefix_cache_tier`` (in ``kwargs``) is the prefill
+        machine's lower cache tier and ``decode_prefix_cache_tier`` the decode machine's (#337):
+        tier names are per machine file."""
         _check_link(link, link_capacity, handoff)
         pre = kwargs.pop("formats", None) or {"weight_format": "bf16", "kv_format": "bf16"}
+        pre_tier = kwargs.pop("prefix_cache_tier", None)
         decode = Sizer(model, decode_machine, workload, calibration=decode_calibration,
-                       formats=decode_formats or dict(pre), **kwargs)  # fmt: skip
+                       formats=decode_formats or dict(pre),
+                       prefix_cache_tier=decode_prefix_cache_tier, **kwargs)  # fmt: skip
         alone = Sizer(model, prefill_machine, workload, calibration=calibration, formats=pre,
-                      **kwargs)  # fmt: skip
+                      prefix_cache_tier=pre_tier, **kwargs)  # fmt: skip
         self._pair(alone, decode, link=link, link_capacity=link_capacity, handoff=handoff,
                    simulate_requests=simulate_requests)  # fmt: skip
 
@@ -814,6 +1266,8 @@ class HeteroSizer:
         # Each machine alone keeps its own KV path (the slowest link spanning it).
         self.prefill_alone = alone
         self.best_paired: Layout | None = None
+        self._bytes: tuple[float, float] | None = None  # hand-off bytes' moments
+        self._alone: dict[tuple[int, int], float] = {}  # mean hand-off alone per (p, d)
         self._steps: tuple[Callable[[str, str], float | None], ...] | None = None
 
     def kv_conversion_s(self, prompt: float, d: int) -> float:
@@ -882,21 +1336,126 @@ class HeteroSizer:
         cap = self.link_capacity_for(prefill_machines, decode_machines)
         return math.inf if per <= 0 else cap / per
 
-    def paired(self, p: int, d: int) -> Layout | None:
+    def link_waits(self, p: int, d: int, n_p: int, n_d: int, rate: float) -> tuple[float, float]:
+        """Mean queueing on the link at ``rate`` with ``n_p`` prefill instances of ``p`` devices
+        and ``n_d`` decode instances of ``d`` (#317): each prefill instance's lanes, each decode
+        instance's lanes and a given link capacity are each an M/G/1 server of the hand-offs'
+        bytes at that bandwidth (a hand-off lands on its own instance's devices, so lanes of
+        idle devices carry nothing). Returns the waits at the sending side (its lanes) and the
+        receiving side (its lanes and the shared capacity); 0 for a link inside one machine
+        (unlimited)."""
+        return self.waits_at(p, d, rate / n_p, rate / n_d, rate)
+
+    def waits_at(self, p: int, d: int, per_prefill: float, per_decode: float,
+                 total: float) -> tuple[float, float]:  # fmt: skip
+        """``link_waits`` by load: requests/s on each prefill instance's lanes, on each decode
+        instance's lanes, and over the link in all (#319)."""
+        lane = self.prefill._link_bytes_per_s()
+        if not math.isfinite(lane) or total <= 0:
+            return 0.0, 0.0
+        if self._bytes is None:
+            self._bytes = self.prefill.handoff_bytes()
+        eb, eb2 = self._bytes
+
+        def wait(arrivals: float, bw: float) -> float:
+            return mg1_wait(arrivals * eb / bw, eb / bw, eb2 / (bw * bw))
+
+        send = wait(per_prefill, p * lane)
+        recv = wait(per_decode, d * lane)
+        if self.link_capacity is not None:
+            recv += wait(total, self.link_capacity)
+        return send, recv
+
+    def mean_ttft(self, p: int, d: int, n_p: int, n_d: int, rate: float) -> tuple[float, float]:
+        """Mean TTFT at ``rate`` over ``n_p`` prefill and ``n_d`` decode instances, split into
+        what more prefill instances shorten (the prefill queue and the senders' lanes) and
+        the rest (prefill, the hand-off alone, the receivers' lanes): returns (that share,
+        the total)."""
+        return self.ttft_at(p, d, rate / n_p, rate / n_d, rate)
+
+    def ttft_at(self, p: int, d: int, per_prefill: float, per_decode: float,
+                total: float) -> tuple[float, float]:  # fmt: skip
+        """``mean_ttft`` by load: requests/s on each prefill instance, on each decode instance
+        and over the link (#319). Call ``prefill.prefill_pool(p, d)`` first."""
+        es, es2 = self.prefill.prefill_moments(p)
+        queue = mg1_wait(per_prefill * es, es, es2)
+        send, recv = self.waits_at(p, d, per_prefill, per_decode, total)
+        if (p, d) not in self._alone:
+            self._alone[p, d] = self.prefill.handoff_mean_s(p, d)
+        restore = self.prefill.restore_mean(p)
+        return queue + send, es + self._alone[p, d] + restore + queue + send + recv
+
+    def prefill_rate(self, p: int, d: int, per_decode: float, total: float) -> float | None:
+        """The most requests/s one ``p``-device prefill instance can take within the mean TTFT
+        target while each ``d``-device decode instance it hands off to takes ``per_decode`` and
+        the link carries ``total`` in all (#319): its pool's rate less the link's queueing.
+        None if no load fits."""
+        pre = self.prefill.prefill_pool(p, d)
+        if pre is None:
+            return None
+        budget = self.prefill.ttft_budget * (1 + 1e-9)
+        if self.ttft_at(p, d, 0.0, per_decode, total)[1] > budget:
+            return None
+        if self.ttft_at(p, d, pre.rate, per_decode, total)[1] <= budget:
+            return pre.rate
+        lo, hi = 0.0, pre.rate
+        for _ in range(60):
+            mid = (lo + hi) / 2
+            fits = self.ttft_at(p, d, mid, per_decode, total)[1] <= budget
+            lo, hi = (mid, hi) if fits else (lo, mid)
+        return lo if lo > 0 else None
+
+    def instances_for(self, pre: Pool, dec: Pool, rate: float, *, most: tuple[int, int]
+                      ) -> tuple[int, int] | None:  # fmt: skip
+        """The fewest (prefill, decode) instances serving ``rate`` within the mean TTFT target,
+        the link's queueing included (#317), at most ``most`` of each; None if none do. Starts
+        from what the pools' rates need and adds an instance to the side whose queueing is
+        larger, while its machine has room."""
+        p, d = pre.devices, dec.devices
+        n_p = max(1, math.ceil(rate / pre.rate * (1 - 1e-12)))
+        n_d = max(1, math.ceil(rate / dec.rate * (1 - 1e-12)))
+        budget = self.prefill.ttft_budget * (1 + 1e-9)
+        while n_p <= most[0] and n_d <= most[1]:
+            front, total = self.mean_ttft(p, d, n_p, n_d, rate)
+            if total <= budget:
+                return n_p, n_d
+            _, recv = self.link_waits(p, d, n_p, n_d, rate)
+            grow_p = front >= recv if n_p < most[0] and n_d < most[1] else n_p < most[0]
+            if grow_p:
+                n_p += 1
+            elif n_d < most[1]:
+                n_d += 1
+            else:
+                return None
+        return None
+
+    def paired(self, p: int, d: int, machines: tuple[int, int] = (1, 1)) -> Layout | None:
         """The best paired layout with prefill instances of ``p`` devices and decode instances
         of ``d``: the most requests/s, then the fewest devices on either machine. The link
-        caps the rate at what it can carry (``link_rate``)."""
+        caps the rate at what it can carry (``link_rate``), and its queueing counts in the
+        mean TTFT (``instances_for``): instances are added to carry it, and the rate is
+        lowered only when the machines can't (#317). ``machines``: copies of the prefill and the
+        decode machine (one each by default)."""
         dec = self.decode.decode_pool(d)
         pre = self.prefill.prefill_pool(p, d) if dec is not None else None
         if dec is None or pre is None:
             return None
-        n_p, n_d = self.prefill.n // p, self.decode.n // d
-        pools_rate = min(n_p * pre.rate, n_d * dec.rate)
-        rate = min(pools_rate, self.link_rate())
-        n_p = min(n_p, math.ceil(rate / pre.rate * (1 - 1e-12)))
-        n_d = min(n_d, math.ceil(rate / dec.rate * (1 - 1e-12)))
+        most = (machines[0] * (self.prefill.n // p), machines[1] * (self.decode.n // d))
+        pools_rate = min(most[0] * pre.rate, most[1] * dec.rate)
+        rate = min(pools_rate, self.link_rate(*machines))
+        got = self.instances_for(pre, dec, rate, most=most)
+        if got is None:  # the link's queue doesn't fit at this rate: the highest that fits
+            lo, hi = 0.0, rate
+            for _ in range(40):
+                mid = (lo + hi) / 2
+                lo, hi = (mid, hi) if self.instances_for(pre, dec, mid, most=most) else (lo, mid)
+            rate, got = lo, self.instances_for(pre, dec, lo, most=most) if lo > 0 else None
+            if got is None:
+                return None
+        n_p, n_d = got
         return Layout("paired", rate, n_p * p + n_d * d, {"prefill": n_p, "decode": n_d},
-                      {"prefill": pre, "decode": dec}, link_bound=rate < pools_rate)  # fmt: skip
+                      {"prefill": pre, "decode": dec},
+                      link_bound=rate < pools_rate * (1 - 1e-9))  # fmt: skip
 
     def energy(self, best: Layout | None, separate_rate: float) -> dict[str, Any] | None:
         """Requests/s per kW and joules per output token, paired and separately, over both
@@ -955,6 +1514,7 @@ class HeteroSizer:
                 "queueing": "M/G/1 per prefill instance",
                 "kv_transfer": "link latency + bytes / (min(p, d) x link bandwidth), "
                 "not overlapped with prefill",
+                **p.prefix_assumptions(),
             },
             "paired": None if best is None else asdict(best),
             "separate": {
@@ -1078,8 +1638,11 @@ def paired_instances(hs: HeteroSizer, lay: Layout, *,
     link = None
     if queued and math.isfinite(lane):
         link = simulate.Link(lane, lambda x: s.wire(x, pre.devices, dec.devices, prefill_s(x)))
+    per = lay.requests_per_s / lay.instances["prefill"]
+    fn = s.prefix_fn(("prefill", pre.devices, 0), per)
+    rs = s.restore_fn(("prefill", pre.devices, 0), per)
     insts = [simulate.Instance("prefill", json.dumps(p_plan[1]), 1, s.chunk, step_time=p_step,
-                               devices=pre.devices, link=link)
+                               devices=pre.devices, link=link, prefix=fn, restore=rs)
              for _ in range(lay.instances["prefill"])]  # fmt: skip
     insts += [simulate.Instance("decode", json.dumps(d_plan[1]), batch, 0, step_time=d_step,
                                 devices=dec.devices)
@@ -1543,6 +2106,11 @@ def _mix_inputs(hs: HeteroSizer) -> tuple[list[tuple[Pool, Pool]], list[Layout],
 MixInputs = tuple[list[tuple[Pool, Pool]], list[Layout], list[Layout]]
 
 
+# Machines of a type ``size_mix`` may buy when none are said to be available: a bound on the
+# instance search only.
+MIX_MOST = 1024
+
+
 def _mix_options(
     hs: HeteroSizer,
     inputs: MixInputs,
@@ -1564,14 +2132,15 @@ def _mix_options(
     if hs.link_capacity is not None and need > hs.link_capacity * (1 + 1e-12):
         pools = []  # a given link can't carry the KV at this rate, whatever the machines
     for pre, dec in pools:
-        n_p = math.ceil(rate / pre.rate * (1 - 1e-12))
-        n_d = math.ceil(rate / dec.rate * (1 - 1e-12))
+        # Enough instances for the pools' rates and for the KV's queue on their own devices'
+        # lanes within the TTFT target (#317), on at most the machines available.
+        most = (avail.get("prefill", MIX_MOST) * (p.n // pre.devices),
+                avail.get("decode", MIX_MOST) * (d.n // dec.devices))  # fmt: skip
+        got = hs.instances_for(pre, dec, rate, most=most)
+        if got is None:
+            continue
+        n_p, n_d = got
         k_p, k_d = _copies(n_p, pre.devices, p.n), _copies(n_d, dec.devices, d.n)
-        if hs.link_capacity is None:
-            # Each machine brings its devices' links: buy enough on each side for the KV.
-            lanes = math.ceil(need / hs.link[1] * (1 - 1e-12))
-            k_p = max(k_p, math.ceil(lanes / p.n))
-            k_d = max(k_d, math.ceil(lanes / d.n))
         if k_p > avail.get("prefill", k_p) or k_d > avail.get("decode", k_d):
             continue
         opt = MixOption("paired", k_p * prefill_cost + k_d * decode_cost,

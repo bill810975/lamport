@@ -18,7 +18,7 @@ lamport calibrate public calibrations/public/corpus/inferencemax.yaml \
 
 `--json` prints the fit as JSON on stdout instead of text: each estimate with its 95% interval, the fitted and uncalibrated errors, and, when asked for, the held-out and prefill results (schema `calib-public-v1`). The calibration file is written either way.
 
-A public calibration describes **vLLM or SGLang as published**, on that GPU, over the corpus's models and versions. It isn't a calibration of your deployment: your own kit run (`lamport calibrate kit`/`fit`) always takes precedence.
+A public calibration describes **vLLM, SGLang or TensorRT-LLM as published**, on that GPU, over the corpus's models and versions. It isn't a calibration of your deployment: your own kit run (`lamport calibrate kit`/`fit`) always takes precedence.
 
 ## Why
 
@@ -41,14 +41,14 @@ All three are machine parameters that published results pin down.
 
 | File | Publisher | Role | Points |
 |---|---|---|---|
-| `inferencemax.yaml` (downloaded) | SemiAnalysis InferenceMAX (InferenceX) public API, 39 benchmark runs (2026-12-17) | **fit** | 1,184 TPOT (vLLM, SGLang, TensorRT-LLM) |
+| `inferencemax.yaml` (downloaded) | SemiAnalysis InferenceMAX (InferenceX) public API, 49 benchmark runs (2026-12-17) | **fit** | 1,273 TPOT (vLLM, SGLang, TensorRT-LLM) |
 | `sglang.yaml` | SGLang Cookbook (`sgl-project/sglang`, Apache-2.0) & LMSYS blog, 9 pages | **fit** (SGLang) | 163 (B200, H200, MI300X, A100, H100; 10 models) |
 | `nim.yaml` | NVIDIA NIM benchmarking page | validation only | 438 |
 | `amd.yaml` | AMD ROCm blog, *LLM Inference* (static-batch latency) | validation only | 32 |
 
-**Selection.** The InferenceMAX points are single-node, aggregated serving on one engine instance (TP ≤ 8, GPUs used = TP), with no speculative decoding or MTP. They cover Llama-3.3-70B (Llama-3.1-70B's architecture) in FP8 and FP4, gpt-oss-120b (MXFP4 experts), DeepSeek-R1 (FP8) and Qwen3.5-397B-A17B (BF16 and FP8 on MI325X and MI355X SGLang). InferenceMAX draws input and output lengths uniformly in [0.8L, L] with `--ignore-eos`, so the corpus records the mean, 0.9L. `fetch_inferencemax.py` applies this selection to the API's records. The fetcher pins all four queries to 2026-12-17. Refresh any older copy before running `evaluate.py` or `serving.py`. The [MI325X SGLang update](../../experiments/public_calibration/README.md#mi325x-sglang) adds 90 measurements and corrects the KV format and provenance on 45 DeepSeek-R1 measurements. The other 3,417 measurements match the previous 3,462-point file.
+**Selection.** The InferenceMAX points are single-node, aggregated serving on one engine instance (TP ≤ 8, GPUs used = TP), with no speculative decoding or MTP. They cover Llama-3.3-70B (Llama-3.1-70B's architecture) in FP8 and FP4, gpt-oss-120b (MXFP4 experts), DeepSeek-R1 (FP8) and Qwen3.5-397B-A17B (BF16 and FP8 on B200, MI300X, MI325X and MI355X SGLang plus two MI355X mixed MXFP4 sweeps; the B200 FP8 runs use FP8 KV). For TensorRT-LLM, the fetcher keeps only runs whose launcher configures a verified checkpoint and KV format, covering 8× B200 and 8× H200. InferenceMAX draws input and output lengths uniformly in [0.8L, L] with `--ignore-eos`, so the corpus records the mean, 0.9L. `fetch_inferencemax.py` applies this selection to the API's records, and records the KV cache format from stored reproduce logs: both B200 vLLM gpt-oss-120b runs (v0.15.1 and v0.22.0) pass `--kv-cache-dtype fp8`; the [gpt-oss KV update](../../experiments/public_calibration/README.md#gpt-oss-kv) changes those 168 B200 vLLM gpt-oss-120b rows to `kv_format: fp8` without changing point counts. The fetcher pins all four queries to 2026-12-17. Refresh any older copy before running `evaluate.py` or `serving.py`. The [B200 and MI300X SGLang update](../../experiments/public_calibration/README.md#b200-and-mi300x-sglang) adds 207 measurements and the [MI355X SGLang update](../../experiments/public_calibration/README.md#mi355x-sglang) adds 60, taking the file from 3,552 to 3,819 points; the [TensorRT-LLM update](../../experiments/public_calibration/README.md#tensorrt-llm) records verified KV formats and reproduce provenance on the 873 TensorRT-LLM measurements without changing point counts; the [MI325X SGLang update](../../experiments/public_calibration/README.md#mi325x-sglang) added 90 measurements and corrected the KV format and provenance on 45 DeepSeek-R1 measurements.
 
-The downloaded `inferencemax.yaml` contains 1,184 measurements each of TPOT, TTFT and throughput. Its file SHA-256 is `5558c8a165f71cc6652a86bd6cbdbe5a359244f417bca10690eb597ce473bb8c`. Each shipped calibration's `data_sha256` covers only its fitted points, including any shipped prefill fit. `convert.py` builds the NIM and AMD files from the collected tables.
+The downloaded `inferencemax.yaml` contains 1,273 measurements each of TPOT, TTFT and throughput. Its file SHA-256 is `ca104b891578355449432008b0355724ed04761af682b1cb3fbe0b11a22d50a4`. Each shipped calibration's `data_sha256` covers only its fitted points, including any shipped prefill fit. `convert.py` builds the NIM and AMD files from the collected tables.
 
 `sglang.yaml` applies the same single-node, aggregated, non-speculative, no-DP-attention selection to the official SGLang Cookbook (`sglang.benchmark.server_traffic` / `sglang serve`) and LMSYS `gpt-oss` blog (`bench_one_batch_server` at batch size 1). Cookbook `random` and ShareGPT runs print exact total input tokens, generated tokens and successful requests, so the corpus records each run's exact mean ISL and OSL alongside verbatim mean TPOT, median TTFT (or mean TTFT where only mean is printed) and output throughput. It spans DeepSeek-R1-0528, gpt-oss-120b, Qwen3-Next-80B-A3B and Qwen3-235B-A22B on 8× B200; Gemma-4-12B, Gemma-4-26B-A4B and Gemma-4-31B (text-only runs, TP1/TP2) on 8× H200; DeepSeek-V3.1, Llama-4-Scout, Llama-4-Maverick, Gemma-4-26B-A4B and Gemma-4-31B on 8× MI300X; Llama-3.1-70B on 8× A100; and gpt-oss-120b batch-1 throughput on B200 and H100.
 
@@ -101,6 +101,7 @@ This rule has no fitted coefficient. Ordinary plans only apply it if the caller 
   | `c0` | host time per step | `c0_s` |
   | `layer`, `decode`, `prefill` | per-layer overhead, compute efficiencies (optional) | `overhead_layer_s`, `efficiency` |
 
+- **Per-layer overhead on native-FP4 machines.** On machines whose machine file declares a native FP4 compute peak (`device.compute.peak_flops_per_s` contains `fp4`, `nvfp4` or `mxfp4`, i.e. 8× B200 and 8× MI355X), `public.space` fits the per-layer kernel/synchronisation overhead `layer` instead of the per-step host overhead `c0` when `bw,hop,c0` is requested by vLLM or TensorRT-LLM; every other machine and engine (including SGLang), and `dataflow` machines, keep `c0`. Native-FP4 kernels are short, so the per-layer launch/synchronisation residual dominates and transfers with model depth across models (36-layer gpt-oss versus 80-layer Llama), whereas software-dequantised MXFP4 kernels on Hopper and CDNA3 confound it. The SGLang B200 decode corpus does not pin a per-layer slope: only two models have more than two points (DeepSeek-R1, 61 layers, 28 points and Qwen3-235B-A22B, 94 layers, 9 points), which fit `layer` near the 5 us prior (6.4 us), while two-point shallow cookbook entries (36 and 48 layers) move it to 78.8 us; the layer fit raises the DeepSeek-V4-Pro TP8 concurrency-1 prediction's error from -19.4% to -20.3% (limit 20%). The gate boundary was informed by the corpus: fitting `layer` on every machine (ungated) fails the transfer guard on the 2026-12-17 snapshot (`score.py transfer` gives held-out model 22.6% and held-out run 17.2%, limit 16.9%) and gives `score.py ttft` TTFT 26.0% with throughput 13.8% (limit 14.3%).
 - **Estimation.** Maximum a posteriori on log-ratio residuals `ln(predicted/published)`, by Levenberg–Marquardt.
   - Each parameter has a log-normal prior centred on its uncalibrated default, one sigma being a factor of 3. A parameter the data can't see stays at its default, and the result marks it.
   - Residual scale is floored at 5%, because published numbers are rounded.
@@ -152,15 +153,17 @@ Elsewhere, a wide interval means the corpus barely constrains that value, as wit
 
 ### SGLang
 
-Combining `inferencemax.yaml` (DeepSeek-R1) with `sglang.yaml` (SGLang Cookbook) provides multi-model SGLang fits on 8× H200, 8× B200 and 8× MI300X (`results/public_calibration/summary_sglang.json`). All three (`h200x8-nvlink.sglang.calib.yaml`, `b200x8-nvlink.sglang.calib.yaml` and `mi300x8-xgmi.sglang.calib.yaml`) are shipped. MI325X and MI355X ship from InferenceX alone, with Qwen3.5 as the second model on each machine. B200 was held back at 55% held-out-model error while it had only four non-DeepSeek points; nine Qwen3-235B-A22B runs (SGLang Cookbook, plain `--tp 8`) bring that to 25% (against 64% uncalibrated). Six Gemma 4 text runs on H200 (12B TP1, 26B-A4B TP1, 31B TP2; conc 1 and 100) add three non-DeepSeek models alongside InferenceMAX's DeepSeek-R1 runs, shipping H200 at 9% held-out-run and 18% held-out-model error (p90 28%, against 38% uncalibrated); four Gemma 4 text runs on MI300X (26B-A4B and 31B at TP1) bring MI300X held-out-model error from 32% (p90 78%) to 30% (p90 71%). Median absolute error of mean TPOT:
+Combining `inferencemax.yaml` (DeepSeek-R1 and Qwen3.5) with `sglang.yaml` (SGLang Cookbook) provides multi-model SGLang fits on 8× H200, 8× B200 and 8× MI300X (`results/public_calibration/summary_sglang.json`). All three (`h200x8-nvlink.sglang.calib.yaml`, `b200x8-nvlink.sglang.calib.yaml` and `mi300x8-xgmi.sglang.calib.yaml`) are shipped. MI325X and MI355X ship from InferenceX alone, with Qwen3.5 as the second model on each machine. On B200 and MI300X the shipped fit leaves out the ten InferenceX Qwen3.5-397B-A17B SGLang runs (39 and 30 TPOT points): with them, B200 predicts DeepSeek-V4-Pro at TP8, concurrency 1, 29.7% below its published 9.84 ms (limit 20%). The 267 InferenceX Qwen3.5 measurements (89 each of TPOT, TTFT and throughput; 39, 30 and 20 TPOT points) remain in the corpus and in the evaluation tables: B200 lists all 80 TPOT points and 49 TTFT points, MI300X all 64 and 39, with the Qwen3.5 points scored under the shipped fit (median |error| 32.86% on B200, 23.71% on MI300X); the shipped calibration files themselves rest on 41 and 34 TPOT points. H200 and MI325X are unchanged. Six Gemma 4 text runs on H200 (12B TP1, 26B-A4B TP1, 31B TP2; conc 1 and 100) add three non-DeepSeek models alongside InferenceMAX's DeepSeek-R1 runs, and four Gemma 4 text runs on MI300X (26B-A4B and 31B at TP1) add two more models. Median absolute error of mean TPOT (B200 and MI300X tables list every point; their shipped fits leave out Qwen3.5-397B):
 
 | Machine | Points (sources) | Models | Uncalibrated (bias) | In sample | Held-out run | Held-out model (p90) | Shipped |
 |---|---|---|---|---|---|---|---|
 | 8× H200 | 21 (4) | DeepSeek-R1, Gemma-4-12B, Gemma-4-26B-A4B, Gemma-4-31B | 38% (−38%) | 8% | **9%** | **18%** (28%) | yes |
-| 8× B200 | 40 (6) | DeepSeek-R1, gpt-oss-120b, Qwen3-Next-80B-A3B, Qwen3-235B-A22B | 64% (−64%) | 15% | **19%** | **25%** (75%) | yes |
-| 8× MI300X | 34 (6) | DeepSeek-R1/V3.1, Llama-4-Scout, Llama-4-Maverick, Gemma-4-26B-A4B, Gemma-4-31B | 69% (−69%) | 25% | **29%** | **30%** (71%) | yes |
+| 8× B200 | 80 (10) | DeepSeek-R1, gpt-oss-120b, Qwen3-Next-80B-A3B, Qwen3-235B-A22B, Qwen3.5-397B-A17B | 64% (−64%) | 17% | **21%** | **24%** (49%) | yes |
+| 8× MI300X | 64 (10) | DeepSeek-R1/V3.1, Llama-4-Scout, Llama-4-Maverick, Gemma-4-26B-A4B, Gemma-4-31B, Qwen3.5-397B-A17B | 75% (−75%) | 24% | **26%** | **30%** (69%) | yes |
 | 8× MI325X | 45 (8) | DeepSeek-R1, Qwen3.5-397B-A17B | 71% (−71%) | 24% | **27%** | **27%** (53%) | yes |
-| 8× MI355X | 55 (8) | DeepSeek-R1, Qwen3.5-397B-A17B | 57% (−57%) | 20% | **22%** | **13%** (46%) | yes |
+| 8× MI355X | 75 (10) | DeepSeek-R1, Qwen3.5-397B-A17B | 63% (−63%) | 14% | **15%** | **9%** (36%) | yes |
+
+Table rule: all points stay in the rows and diagnostics (Points/sources/uncalibrated over all 80/64), the shipped B200/MI300X calibration fits use only non-Qwen points, In sample is the shipped-fit median over all points with the per-model Qwen3.5 residual line under the shipped fit, held-out run/model apply the same exclusion in every fold fit, and the calibration file and index describe only the fitted points.
 
 **Fitted values (SGLang):**
 
@@ -170,13 +173,48 @@ Combining `inferencemax.yaml` (DeepSeek-R1) with `sglang.yaml` (SGLang Cookbook)
 | B200 *(shipped)* | 52% [35, 78] | 3.9 µs [0.2, 64] *(unidentified)* | 5.4 ms [3.5, 8.4] |
 | MI300X *(shipped)* | 39% [27, 56] | 3.0 µs [0.2, 50] *(unidentified)* | 8.8 ms [2.7, 29] |
 | MI325X *(shipped)* | 68% [40, 100] | 2.1 µs [0.2, 28] *(unidentified)* | 14.0 ms [8.7, 22.7] |
-| MI355X *(shipped)* | 74% [48, 100] | 2.9 µs [0.2, 36] *(unidentified)* | 9.1 ms [4.7, 17.5] |
+| MI355X *(shipped)* | 45% [34, 61] | 2.1 µs [0.2, 24] *(unidentified)* | 7.4 ms [4.1, 13.4] |
 
 - On all three machines, fitting to `sglang.yaml` alone (never seeing InferenceMAX) already cuts error on the held-out InferenceMAX SGLang runs from 36% to 15% on H200 (`n=15`), from 66% to 19% on MI300X (`n=15`), and from 64% to 23% on B200 (`n=18`). On the never-fitted NVIDIA NIM H200 table (`n=81`, Llama-3.1-8B and 70B), the shipped H200 SGLang calibration cuts median error from 36% to 23%.
-- B200 was not shipped while 27 of its 31 points were DeepSeek-R1 (61 layers, driving `c0 ≈ 5.1 ms`) and gpt-oss-120b and Qwen3-Next-80B-A3B had only two ShareGPT points each: holding out DeepSeek-R1 left four points across two disparate architectures, giving 55% held-out-model error. Qwen3-235B-A22B (94 layers, 128 experts; nine runs: standard 1k/1k at concurrency 1, 16 and 100, reasoning 1k/8k and summarization 8k/1k at 1, 16 and 64) adds a third non-DeepSeek model, so 13 of 40 points are now non-DeepSeek and held-out-model error is 25%. The 90th percentile stays high (75%), so a model unlike any in the corpus can still be far off.
-- On stage-2 TTFT (concurrency ≤ 16), prefill efficiency did not beat the overhead-only baseline on both held-out tests for H200 (`n=12`, held-out run 47% vs 42%, held-out model 47% vs 50%, serving overhead 41 ms) or MI300X (`n=21`, held-out run 45% vs 37%, held-out model 51% vs 54%, serving overhead 70 ms), so prefill stays at the model default there. On B200 (`n=29` with the Qwen3-235B-A22B points; was `n=23`, 41% vs 48% and 76% vs 76%) it now does on both (held-out run 44% vs 48%, held-out model 48% vs 59%), so the B200 SGLang calibration ships prefill efficiency 0.14 [0.07, 0.28] with a 104 ms serving overhead. TTFT error stays large either way.
+- B200's shipped fit rests on 41 points from six sources across four models (27 DeepSeek-R1, 9 Qwen3-235B-A22B, 2 gpt-oss-120b, 2 Qwen3-Next-80B-A3B), with held-out-model error 21% (p90 61%). Its evaluation table keeps all 80 points, including the 39 Qwen3.5-397B-A17B points scored under the shipped fit (median |error| 32.86%, bias +32.86%); the pooled fit does not ship because it predicts DeepSeek-V4-Pro at TP8, concurrency 1, 29.7% below its published 9.84 ms (limit 20%). MI300X's table likewise keeps all 64 points, including 30 Qwen3.5-397B-A17B points scored at 23.71% (bias -11.05%), while its shipped fit keeps 34 points from six sources (held-out run 26%, held-out model 30% p90 69% on the table; 27.62%/34.19% on the 34 shipped-fit points).
+- On stage-2 TTFT (concurrency ≤ 16), prefill efficiency ships on B200 (efficiency 0.12 [0.08, 0.17] with a 99 ms serving overhead) and not on MI300X (the 29/21 fitted points give held-out run 38% vs 35%, held-out model 48% vs 51%); the tables list all 49/39 points scored under that recipe (B200 42% vs 41% run, 43% vs 43% model; MI300X 49% vs 51% run, 52% vs 52% model). MI325X and MI355X keep the shipped prefill choices. TTFT error stays large either way.
 - On MI325X, withholding both Qwen3.5 precisions gives 30.3% median TPOT error on 30 points (71.5% uncalibrated). Withholding DeepSeek-R1 gives 22.9% on 15 points (66.0% uncalibrated). The pooled median weights Qwen twice as heavily. Across the 27 low-concurrency TTFT points, the prefill fit beats overhead alone by run (56.6% vs 59.9%) and by model (63.1% vs 72.7%). It also passes the TPOT guard (19.0% in sample including prefill). TTFT errors remain large even with that fit.
-- On MI355X, holding out both Qwen3.5 precisions together gives 10.8% median TPOT error across 38 points (57.4% uncalibrated). Holding out DeepSeek-R1 gives 22.7% across 17 points (50.9% uncalibrated). These are only two model folds. Qwen3.5 dominates the pooled median and its 90th percentile is still 52.7%. The 27 low-concurrency TTFT points favour a fitted prefill efficiency by run (47.8% vs 50.3% for overhead alone) but lose by model (61.1% vs 56.6%), so prefill stays at the default.
+- On MI355X, held-out-model error is 9% (p90 36%) across 75 points from two model folds. The 39 low-concurrency TTFT points no longer favour a fitted prefill efficiency by run (44% vs 34% for overhead alone) or by model (36% vs 32%), so prefill stays at the default; serving overhead is 122 ms.
+
+### TensorRT-LLM
+
+InferenceMAX TensorRT-LLM runs provide fits on 8× B200 and 8× H200
+(`results/public_calibration/summary_trtllm.json`). Both ship
+(`b200x8-nvlink.trtllm.calib.yaml`, `h200x8-nvlink.trtllm.calib.yaml`). B200 combines
+Llama-3.3-70B (FP8 and NVFP4 weights), gpt-oss-120b (BF16/MXFP4 experts, FP8 KV) and
+DeepSeek-R1-0528 (FP8) over 201 usable TPOT points from 7 runs; H200 combines
+Llama-3.3-70B (FP8) and gpt-oss-120b (BF16/MXFP4 experts, BF16 KV) over 84 usable points
+from 5 runs. Three points per machine exceed Lamport's memory reserve and are left out of
+every fit and score. The verified launch formats and counts by source are in the
+[TensorRT-LLM section](../../experiments/public_calibration/README.md#tensorrt-llm).
+Median absolute error of mean TPOT:
+
+| Machine | Points (sources) | Models | Uncalibrated (bias) | In sample | Held-out run | Held-out model (p90) | Shipped |
+|---|---|---|---|---|---|---|---|
+| 8× B200 | 201 (7) | DeepSeek-R1-0528, gpt-oss-120b, Llama-3.3-70B | 48% (−48%) | 10% | **11%** | **14%** (41%) | yes |
+| 8× H200 | 84 (5) | gpt-oss-120b, Llama-3.3-70B | 31% (−31%) | 9% | **10%** | **18%** (33%) | yes |
+
+**Fitted values (TensorRT-LLM):**
+
+| Machine | Bandwidth reached | Hop latency | Host time per step |
+|---|---|---|---|
+| B200 *(shipped)* | 55% [48, 63] | 21 µs [17, 27] | 0.36 ms [0.07, 1.99] *(unidentified)* |
+| H200 *(shipped)* | 84% [74, 95] | 1.9 µs [0, 238] *(unidentified)* | 4.0 ms [2.4, 6.7] |
+
+- Both machines beat uncalibrated on both held-out tests: B200 11% held-out run and 14%
+  held-out model against 48% uncalibrated; H200 10% and 18% against 31%. B200 rests on
+  three models and seven runs, H200 on two models and five runs, so H200's model test has
+  just two folds.
+- On stage-2 TTFT (concurrency ≤ 16), the fitted prefill efficiency did not beat the
+  overhead-only baseline on held-out runs on either machine (B200 102 points: 51% vs 49%
+  by run, 37% vs 44% by model, `t0` 40 ms, uncalibrated 72%; H200 45 points: 77% vs 39% by
+  run, 83% vs 22% by model, `t0` 46 ms, uncalibrated 55%), so prefill stays at the model
+  default. TTFT error stays large on TensorRT-LLM.
 
 ## Prefill, from TTFT
 
@@ -230,14 +268,15 @@ Median absolute error (median signed error):
 |---|---|---|---|---|---|---|
 | 8× H100 | 20 | **6%** (+6%) | 60% (+60%) | 44% (−44%) | 21% (−17%) | 5% (−5%) |
 | 8× H200 | 27 | **10%** (+10%) | 67% (+67%) | 43% (−43%) | 25% (−25%) | 8% (−8%) |
-| 8× B200 | 46 | **15%** (−10%) | 64% (+64%) | 42% (−42%) | 13% (−3%) | 17% (+12%) |
+| 8× B200 | 48 | **10%** (+8%) | 73% (+73%) | 58% (−57%) | 37% (−32%) | 10% (−7%) |
 | 8× MI300X | 29 | **12%** (−4%) | 113% (+113%) | 26% (−21%) | 16% (−1%) | 11% (+5%) |
 | 8× MI325X | 26 | **10%** (−2%) | 105% (+105%) | 21% (−18%) | 14% (+2%) | 10% (+3%) |
-| 8× MI355X | 38 | **10%** (+2%) | 87% (+87%) | 44% (−44%) | 12% (−10%) | 10% (−0%) |
+| 8× MI355X | 38 | **9%** (+3%) | 87% (+87%) | 44% (−44%) | 13% (−12%) | 9% (−2%) |
 
 **What it shows:**
-- **Median absolute throughput error ranges from 6% to 15%** across machines with the public calibrations. Without calibration, median signed error ranges from +60% to +113%.
-- **TTFT under load has a median absolute error of 12–25%** after adding the per-request serving overhead. Median signed error is negative on five machines and +2% on MI325X.
+- **Median absolute throughput error ranges from 6% to 12%** across machines with the public calibrations. Without calibration, median signed error ranges from +60% to +113%.
+- **TTFT under load has a median absolute error of 13–37%** after adding the per-request serving overhead. Median signed error is negative on five machines and +2% on MI325X.
+- The B200 row moved from 46 runs and 13% (−3%) TTFT error to 48 runs and 37% (−32%) for two reasons unrelated to routing replay: #214 stopped shipping B200's fitted vLLM prefill efficiency (0.30) because the TPOT-preservation guard failed, so B200 prefill uses the 0.75 default (36% on the same 46 runs), and #275's KV admission makes two Llama-3.1-70B 8k-prompt runs (imax-40030, imax-40752) feasible. On the 46 common runs, routing replay leaves the B200 TTFT median unchanged (36.4%); across all 48 runs it lowers B200 throughput error from 14% to 10%. Main's #342 (FP8 KV on the two B200 vLLM gpt-oss-120b runs, with the refreshed B200 calibration) also moves the other B200 cells.
 - For a TTFT-bound `lamport pd` plan, allow a margin or validate with `lamport bench`.
 
 Six runs were skipped because their batch doesn't fit Lamport's KV reserve at that concurrency; the engine queues requests instead.
@@ -309,6 +348,26 @@ At a 10 ms target (173 decisions) the calibrated pick is the best measured choic
 
 What this shows is a choice among configurations someone actually ran, on GPUs, for decode at fixed concurrency. It doesn't show a measured speedup of a Lamport plan over an engine's default. That is what `lamport bench ab` measures on your hardware.
 
+### Comparing engines
+
+`lamport plan --engine vllm --engine sglang --calibration public` searches each requested
+engine's legal splits independently, using that machine's calibration for each engine. A missing
+calibration is reported and excluded. The overall pick uses predicted TPOT; engines within the
+10% tie band remain a tie. The output's A8 comparison explains differences in the selected
+sharding groups, per-step host overhead and critical-stage memory-bound time. These are
+side-by-side model terms, not a causal counterfactual.
+
+Cross-engine accuracy needs paired measurements: the same machine, model, formats, prompt/output
+lengths and concurrency measured on each engine. The 2026-12-17 InferenceMAX snapshot has one
+same-model/same-machine vLLM–SGLang overlap (gpt-oss-120b on B200), but the SGLang points use
+different workloads from the vLLM points. It therefore supplies zero exactly matched groups and
+cannot support a hit-rate claim. `python experiments/public_calibration/engine_ranking.py` evaluates
+held-out predictions on exact workload matches, publishes the hit rate and every miss, and reports
+an empty sample as unavailable rather than treating it as success. Its score is among measured TP
+configurations, not unmeasured plans. Each calibration's `environment` records the engine versions
+in its measurements; these may differ from the pinned legality profiles (vLLM 0.34.0 and SGLang
+1.0.0), so comparisons inherit that version-transfer assumption.
+
 ## Importing furiosa-perf results
 
 [furiosa-perf](https://github.com/furiosa-ai/furiosa-perf) is FuriosaAI's serving benchmark for RNGD (and vLLM on GPUs). Every point it measures is a self-describing `record.json`. It holds the model, the device count, the TP/PP/DP layout in cards, the backend version, the fixed input and output lengths, the concurrency, and the client's TPOT and TTFT statistics. `lamport calibrate import` turns such results into a corpus:
@@ -356,6 +415,6 @@ lamport calibrate public tt-p300x2.yaml --machine tenstorrent-p300x2 --engine vl
 - **AMD and B200 transfer poorly across models.** gpt-oss's MXFP4 experts reach a lower share of bandwidth than FP8 dense layers, and 4-bit Llama at TP1 runs about 30% slower than one shared bandwidth parameter implies. One calibration across formats is therefore off by about ±15–35% on a model it hasn't seen. If your model and format are in the corpus, the in-sample and held-out-run rows apply. If not, the held-out-model row does.
 - **One node.** No disaggregated, multi-node, speculative or MTP points.
 - **vLLM prefill is calibrated on B200, MI300X and MI325X.** Elsewhere the fitted value lost at least one holdout to the default. TTFT predictions leave out the 28–39 ms per-request serving overhead that published TTFTs include.
-- **SGLang and TensorRT-LLM.** SGLang is shipped for 8× H200, 8× B200, 8× MI300X, 8× MI325X and 8× MI355X (via `--engine sglang --calibration public` or `--calibration public:sglang`). B200's 25% held-out-model error rests on four models, 27 of its 40 points are still DeepSeek-R1, and its 90th percentile is 75%. H200's 18% held-out-model error rests on four models (21 TPOT points: 15 DeepSeek-R1 from InferenceMAX and 6 Gemma 4 points from one Cookbook page), with hop latency unidentified. The MI325X and MI355X model tests each have just two folds. A100 has only Llama-3.1-70B, so it lacks a held-out-model test and is not shipped yet. TensorRT-LLM calibrations aren't shipped yet either; fit any of them with `--engine`.
+- **SGLang and TensorRT-LLM.** SGLang is shipped for 8× H200, 8× B200, 8× MI300X, 8× MI325X and 8× MI355X (via `--engine sglang --calibration public` or `--calibration public:sglang`). B200's shipped fit rests on 41 TPOT points from six sources and four models (27 of them DeepSeek-R1), with held-out-model error 21% (p90 61%) and prefill shipped; its evaluation table lists all 80 points, scoring the 39 excluded Qwen3.5-397B-A17B points at 32.86% under the shipped fit. MI300X's shipped fit rests on 34 TPOT points from six sources (held-out-model error 34%, p90 71%, no prefill); its table lists all 64 points, scoring the 30 excluded Qwen3.5-397B-A17B points at 23.71%. MI355X's 9% held-out-model error rests on 75 TPOT points from two models; its AttnFP8-V2 sweep uses a tuple that models non-expert weights as FP8 while only the checkpoint's attention projections are FP8. H200's 18% held-out-model error rests on four models (21 TPOT points: 15 DeepSeek-R1 from InferenceMAX and 6 Gemma 4 points from one Cookbook page), with hop latency unidentified. The MI325X and MI355X model tests each have just two folds. A100 has only Llama-3.1-70B, so it lacks a held-out-model test and is not shipped yet. TensorRT-LLM is shipped for 8× B200 and 8× H200 (via `--calibration public:trtllm`). B200's 14% held-out-model error rests on three models (201 TPOT points, 7 runs); H200's 18% (p90 33%) rests on two models (84 TPOT points, 5 runs) with hop latency unidentified, against 31% uncalibrated. Prefill stays at the model default on both.
 - **The NIM page's statistic is unlabelled.** It's read as a mean; at concurrency 1 mean and median agree.
 - **InferenceMAX licence.** The code repository is Apache-2.0, and no licence is stated for its result data. So the data is downloaded, not redistributed. The shipped calibration files hold only fitted parameters, and each fitted point keeps its run's URL.

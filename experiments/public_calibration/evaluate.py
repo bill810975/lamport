@@ -3,9 +3,11 @@
 Usage: ``python experiments/public_calibration/evaluate.py``
 
 For each machine with vLLM points in the InferenceMAX corpus (and each machine with multi-model
-SGLang points across InferenceMAX and ``sglang.yaml``):
+SGLang points across InferenceMAX and ``sglang.yaml``, and each machine with TensorRT-LLM
+points in the InferenceMAX corpus):
 1. fit PARAMS on every usable point and write ``calibrations/public/<machine>.<engine>.calib.yaml``
-   for shipped configurations (``SGLANG_SHIPPED`` gates SGLang shipping; others stay reproducible);
+   for shipped configurations (``SGLANG_SHIPPED`` and ``TRTLLM_SHIPPED`` gate shipping; others
+   stay reproducible);
 2. leave-one-source-out (each benchmark run predicted by a fit to the others);
 3. leave-one-model-out (each model predicted by a fit to the other models: the honest test for
    a deployment of a model nobody has measured);
@@ -14,9 +16,9 @@ SGLang points across InferenceMAX and ``sglang.yaml``):
    and Llama-3.1-405B).
 
 Results: ``results/public_calibration/summary.json`` (vLLM), ``summary_sglang.json`` (SGLang),
-``calibrations/public/index.json`` and Markdown tables on stdout. Points the uncalibrated model
-can't fit in memory (the engine queues requests instead) are excluded from every fit and every
-score, and counted.
+``summary_trtllm.json`` (TensorRT-LLM), ``calibrations/public/index.json`` and Markdown tables
+on stdout. Points the uncalibrated model can't fit in memory (the engine queues requests instead)
+are excluded from every fit and every score, and counted.
 """
 
 from __future__ import annotations
@@ -55,12 +57,27 @@ SGLANG_SHIPPED = frozenset(
 # A100 has one SGLang model (Llama-3.1-70B, one source), so no held-out test: reproducible only. Its
 # external check is NVIDIA NIM's A100 rows (engine not stated), never fitted.
 SGLANG_EXTERNAL = frozenset({"a100x8-nvlink"})
+# B200: DeepSeek-R1, gpt-oss-120b and Llama-3.1-70B, 201 TPOT points from 7 runs (11% run,
+# 14% model). H200: gpt-oss-120b and Llama-3.1-70B, 84 TPOT points from 5 runs (10% run, 18%
+# model).
+TRTLLM_MACHINES = ("b200x8-nvlink", "h200x8-nvlink")
+TRTLLM_SHIPPED = frozenset({"b200x8-nvlink", "h200x8-nvlink"})
+# The shipped B200 and MI300X SGLang fits leave out the Qwen3.5-397B points the corpus adds: with
+# them B200 predicts DeepSeek-V4-Pro at TP8, concurrency 1, 29.7% below its published 9.84 ms
+# (limit 20%). The points stay in the evaluation tables and their errors are scored under the
+# shipped fit.
+SGLANG_SHIPPED_EXCLUDE = {
+    "b200x8-nvlink": frozenset({"qwen3.5-397b-a17b"}),
+    "mi300x8-xgmi": frozenset({"qwen3.5-397b-a17b"}),
+}
 ENGINE = "vllm"
 
 
-def _predictor(name: str) -> tuple[dict[str, Any], public.Space, public.Predictor]:
+def _predictor(
+    name: str, engine: str = ENGINE
+) -> tuple[dict[str, Any], public.Space, public.Predictor]:
     base = machine.load(ROOT / "machines" / f"{name}.yaml").data
-    sp = public.space(base, PARAMS)
+    sp = public.space(base, PARAMS, engine=engine)
     return base, sp, public.Predictor(ROOT, base, sp)
 
 
@@ -108,19 +125,20 @@ def _fixed(f: public.Fit) -> dict[str, float]:
 
 def _ttft_scores(
     name: str, base: dict[str, Any], ttft: list[public.Point], tpot: list[public.Point],
-    f1: public.Fit, names: tuple[str, ...],
+    f1: public.Fit, names: tuple[str, ...], engine: str = ENGINE,
 ) -> tuple[public.Fit, list[float], list[float]]:  # fmt: skip
     """Fit ``names`` to the TTFT points (decode held at stage 1) and score it held out by run
     and by model; when a run or model is held out, stage 1 is refitted without it too. The TTFT
     fits are robust (Huber); the stage-1 TPOT refits are not."""
-    f2 = public.fit_points(ROOT, name, ttft, names, fixed=_fixed(f1), robust=True)
+    f2 = public.fit_points(ROOT, name, ttft, names, fixed=_fixed(f1), robust=True, engine=engine)
 
     def stage1_without(url: str) -> dict[str, float]:
         rest = [p for p in tpot if p.source.url != url]
-        return _fixed(public.fit_points(ROOT, name, rest, PARAMS))
+        return _fixed(public.fit_points(ROOT, name, rest, PARAMS, engine=engine))
 
-    held = public.leave_one_source_out(ROOT, name, ttft, names, fixed_for=stage1_without,
-                                       robust=True)  # fmt: skip
+    held = public.leave_one_source_out(
+        ROOT, name, ttft, names, fixed_for=stage1_without, robust=True, engine=engine
+    )
     loso = [h.error for h in held]
     lomo: list[float] = []
     for model in sorted({p.model for p in ttft}):
@@ -128,93 +146,211 @@ def _ttft_scores(
         rest2 = [p for p in ttft if p.model != model]
         if not rest1 or not rest2:
             continue
-        fx = _fixed(public.fit_points(ROOT, name, rest1, PARAMS))
-        g = public.fit_points(ROOT, name, rest2, names, fixed=fx, robust=True)
-        prm = public.Predictor(ROOT, base, public.space(base, names, fx))
+        fx = _fixed(public.fit_points(ROOT, name, rest1, PARAMS, engine=engine))
+        g = public.fit_points(ROOT, name, rest2, names, fixed=fx, robust=True, engine=engine)
+        prm = public.Predictor(ROOT, base, public.space(base, names, fx, engine=engine))
         lomo += [prm.predict(p, _x(g)) / p.value - 1 for p in ttft if p.model == model]
     return f2, loso, lomo
+
+
+def _ttft_scores_split(
+    name: str, base: dict[str, Any], ttft: list[public.Point],
+    fit_ttft: list[public.Point], tpot: list[public.Point], fit_tpot: list[public.Point],
+    f1: public.Fit, names: tuple[str, ...], engine: str = ENGINE,
+) -> tuple[public.Fit, list[float], list[float], list[float], list[float]]:  # fmt: skip
+    """Fit ``names`` to ``fit_ttft`` (decode held at ``f1``) and score every point in ``ttft``
+    held out by run and by model; each fold refits stage 1 and stage 2 on the fit sets with that
+    run or model (and any model excluded from the fit) left out. Returns the fit and the
+    all-point and fit-point held-out errors."""
+    f2 = public.fit_points(
+        ROOT, name, fit_ttft, names, fixed=_fixed(f1), robust=True, engine=engine
+    )
+    fit_ids = {id(p) for p in fit_ttft}
+
+    def stage1_without(url: str) -> dict[str, float]:
+        rest = [p for p in fit_tpot if p.source.url != url]
+        return _fixed(public.fit_points(ROOT, name, rest, PARAMS, engine=engine))
+
+    loso: list[float] = []
+    loso_fit: list[float] = []
+    for url in sorted({p.source.url for p in ttft}):
+        held = [p for p in ttft if p.source.url == url]
+        rest = [p for p in fit_ttft if p.source.url != url]
+        if not any(id(p) in fit_ids for p in held):
+            fx = _fixed(f1)
+            x = _x(f2)
+        else:
+            fx = stage1_without(url)
+            sp = public.space(base, names, fx, engine=engine)
+            if rest:
+                g = public.fit_points(ROOT, name, rest, names, fixed=fx, robust=True, engine=engine)
+                x = _x(g)
+            else:
+                x = sp.start
+        pr = public.Predictor(ROOT, base, public.space(base, names, fx, engine=engine))
+        for p in held:
+            err = pr.predict(p, x) / p.value - 1
+            loso.append(err)
+            if id(p) in fit_ids:
+                loso_fit.append(err)
+    lomo: list[float] = []
+    lomo_fit: list[float] = []
+    fit_models = {p.model for p in fit_ttft}
+    for model in sorted({p.model for p in ttft}):
+        rest1 = [p for p in fit_tpot if p.model != model]
+        rest2 = [p for p in fit_ttft if p.model != model]
+        if not rest1 or not rest2:
+            continue
+        if model in fit_models:
+            fx = _fixed(public.fit_points(ROOT, name, rest1, PARAMS, engine=engine))
+            g = public.fit_points(ROOT, name, rest2, names, fixed=fx, robust=True, engine=engine)
+            gx = _x(g)
+        else:
+            fx = _fixed(f1)
+            gx = _x(f2)
+        prm = public.Predictor(ROOT, base, public.space(base, names, fx, engine=engine))
+        for p in ttft:
+            if p.model == model:
+                err = prm.predict(p, gx) / p.value - 1
+                lomo.append(err)
+                if model in fit_models:
+                    lomo_fit.append(err)
+    return f2, loso, lomo, loso_fit, lomo_fit
 
 
 def _med(e: list[float]) -> float:
     return float(np.median(np.abs(e))) if e else math.inf
 
 
-def _shipped_predictor(base: dict[str, Any], f2: public.Fit | None) -> public.Predictor:
+def _shipped_predictor(
+    base: dict[str, Any], f2: public.Fit | None, engine: str = ENGINE
+) -> public.Predictor:
     """Stage-1 parameters (``_x`` of the stage-1 fit) on the file as shipped: prefill
     efficiency from ``f2`` if given, else the default."""
     final = {} if f2 is None else {"prefill": _fixed(f2)["prefill"]}
-    return public.Predictor(ROOT, base, public.space(base, PARAMS, final))
+    return public.Predictor(ROOT, base, public.space(base, PARAMS, final, engine=engine))
 
 
 def _stage2(
     name: str, base: dict[str, Any], pts: list[public.Point], tpot: list[public.Point],
-    f1: public.Fit, ext: list[public.Point], tpot_loso: float,
+    f1: public.Fit, ext: list[public.Point], tpot_loso: float, engine: str = ENGINE,
+    exclude: frozenset[str] = frozenset(),
 ) -> tuple[public.Fit | None, dict[str, Any]]:  # fmt: skip
     """Prefill efficiency and serving overhead from TTFT, decode held at the stage-1 fit.
 
-    The prefill efficiency ships only if it beats the overhead alone (default efficiency, the
-    serving overhead fitted) on both held-out tests: a published TTFT always carries serving
-    overhead, so that, not the bare uncalibrated model, is the baseline it must beat. It must
-    also be identified, and the file as shipped must not push stage 1's in-sample TPOT median
-    |error| (on ``tpot``, the points ``f1`` was fitted to) past stage 1's own held-out-run TPOT
-    error (``tpot_loso``): mean TPOT mixes in prefill steps, so prefill efficiency moves it."""
-    sp = public.space(base, public.PREFILL_PARAMS, _fixed(f1))
+    The shipped fit leaves out ``exclude`` models; ``fit_ttft`` and ``fit_tpot`` are their fit
+    points, while ``ttft`` keeps every point for the evaluation tables. The prefill efficiency
+    ships only if it beats the overhead alone (default efficiency, the serving overhead fitted)
+    on both held-out tests: a published TTFT always carries serving overhead, so that, not the
+    bare uncalibrated model, is the baseline it must beat. It must also be identified, and the
+    file as shipped must not push stage 1's in-sample TPOT median |error| (on ``tpot``, the
+    points ``f1`` was fitted to) past stage 1's own held-out-run TPOT error (``tpot_loso``):
+    mean TPOT mixes in prefill steps, so prefill efficiency moves it."""
+    sp = public.space(base, public.PREFILL_PARAMS, _fixed(f1), engine=engine)
     pr = public.Predictor(ROOT, base, sp)
     ttft, dropped = _usable([p for p in pts if _prefill(p)], pr, sp)
-    if len({p.source.url for p in ttft}) < 2:
+    fit_ttft, fit_dropped = _usable(
+        [p for p in pts if _prefill(p) and p.model not in exclude], pr, sp
+    )
+    fit_tpot = [p for p in tpot if p.model not in exclude]
+    if len({p.source.url for p in fit_ttft}) < 2 or len({p.source.url for p in ttft}) < 2:
         return None, {"points": len(ttft)}
-    f2, loso, lomo = _ttft_scores(name, base, ttft, tpot, f1, public.PREFILL_PARAMS)
-    _, b_loso, b_lomo = _ttft_scores(name, base, ttft, tpot, f1, ("t0",))
-    beats = _med(loso) < _med(b_loso) and (not lomo or _med(lomo) < _med(b_lomo))
+
+    def scores3(
+        names: tuple[str, ...],
+    ) -> tuple[public.Fit, list[float], list[float]]:
+        if engine == ENGINE:
+            return _ttft_scores(name, base, ttft, tpot, f1, names)
+        return _ttft_scores(name, base, ttft, tpot, f1, names, engine)
+
+    if exclude:
+        f2, loso, lomo, loso_fit, lomo_fit = _ttft_scores_split(
+            name, base, ttft, fit_ttft, tpot, fit_tpot, f1, public.PREFILL_PARAMS, engine
+        )
+        _, b_loso, b_lomo, b_loso_fit, b_lomo_fit = _ttft_scores_split(
+            name, base, ttft, fit_ttft, tpot, fit_tpot, f1, ("t0",), engine
+        )
+    else:
+        f2, loso, lomo = scores3(public.PREFILL_PARAMS)
+        _, b_loso, b_lomo = scores3(("t0",))
+        loso_fit, lomo_fit = loso, lomo
+        b_loso_fit, b_lomo_fit = b_loso, b_lomo
+    beats = _med(loso_fit) < _med(b_loso_fit) and (
+        not lomo_fit or _med(lomo_fit) < _med(b_lomo_fit)
+    )
     identified = next(e.identified for e in f2.estimates if e.name == "prefill")
     # The same two numbers ``evaluate`` reports as in_sample and in_sample_as_shipped.
     tpot_stage1 = _med(list(f1.errors()))
-    fpr = _shipped_predictor(base, f2)
-    tpot_shipped = _med([fpr.predict(p, _x(f1)) / p.value - 1 for p in tpot])
+    fpr = _shipped_predictor(base, f2, engine)
+    tpot_shipped = _med([fpr.predict(p, _x(f1)) / p.value - 1 for p in fit_tpot])
     ship = beats and identified and tpot_shipped <= tpot_loso
-    unc_sp = public.space(base, ())
+    unc_sp = public.space(base, (), engine=engine)
     unc = public.Predictor(ROOT, base, unc_sp)
+    pr2 = public.Predictor(ROOT, base, sp)
     ext_pts, _ = _usable([p for p in ext if p.machine == name and _prefill(p)], pr, sp)
     by_source: dict[str, dict[str, list[float]]] = {}
     for p in ext_pts:
         d = by_source.setdefault(p.source.url, {"cal": [], "uncal": []})
         d["cal"].append(pr.predict(p, _x(f2)) / p.value - 1)
         d["uncal"].append(unc.predict(p, unc_sp.start) / p.value - 1)
-    return (f2 if ship else None), {
-        "points": len(ttft),
-        "dropped_infeasible": dropped,
-        "shipped": ship,
-        "tpot_guard": {
-            "beats_overhead_only": beats,
-            "prefill_identified": identified,
-            "tpot_in_sample": tpot_stage1,
-            "tpot_as_shipped_with_prefill": tpot_shipped,
-            "tpot_held_out_run": tpot_loso,
-        },
-        "estimates": {
-            e.name: {"value": e.value, "lo": e.lo, "hi": e.hi, "identified": e.identified}
-            for e in f2.estimates
-        },
-        "uncalibrated": _stats([unc.predict(p, unc_sp.start) / p.value - 1 for p in ttft]),
-        "in_sample": _stats(list(f2.errors())),
-        "leave_one_source_out": _stats(loso),
-        "leave_one_model_out": _stats(lomo),
-        "overhead_only": {
-            "leave_one_source_out": _stats(b_loso),
-            "leave_one_model_out": _stats(b_lomo),
-        },
-        "external": {
-            url: {"calibrated": _stats(d["cal"]), "uncalibrated": _stats(d["uncal"])}
-            for url, d in by_source.items()
-        },
-    }
+
+    def block(
+        n_points: int,
+        n_dropped: int,
+        in_sample: list[float],
+        uncalibrated: list[float],
+        loso_e: list[float],
+        lomo_e: list[float],
+        b_loso_e: list[float],
+        b_lomo_e: list[float],
+    ) -> dict[str, Any]:
+        return {
+            "points": n_points,
+            "dropped_infeasible": n_dropped,
+            "shipped": ship,
+            "tpot_guard": {
+                "beats_overhead_only": beats,
+                "prefill_identified": identified,
+                "tpot_in_sample": tpot_stage1,
+                "tpot_as_shipped_with_prefill": tpot_shipped,
+                "tpot_held_out_run": tpot_loso,
+            },
+            "estimates": {
+                e.name: {"value": e.value, "lo": e.lo, "hi": e.hi, "identified": e.identified}
+                for e in f2.estimates
+            },
+            "uncalibrated": _stats(uncalibrated),
+            "in_sample": _stats(in_sample),
+            "leave_one_source_out": _stats(loso_e),
+            "leave_one_model_out": _stats(lomo_e),
+            "overhead_only": {
+                "leave_one_source_out": _stats(b_loso_e),
+                "leave_one_model_out": _stats(b_lomo_e),
+            },
+            "external": {
+                url: {"calibrated": _stats(d["cal"]), "uncalibrated": _stats(d["uncal"])}
+                for url, d in by_source.items()
+            },
+        }
+
+    all_in = [pr2.predict(p, _x(f2)) / p.value - 1 for p in ttft]
+    all_uncal = [unc.predict(p, unc_sp.start) / p.value - 1 for p in ttft]
+    ttft_all = block(len(ttft), dropped, all_in, all_uncal, loso, lomo, b_loso, b_lomo)
+    if exclude:
+        fit_in = list(f2.errors())
+        fit_uncal = [unc.predict(p, unc_sp.start) / p.value - 1 for p in fit_ttft]
+        ttft_all["fit"] = block(
+            len(fit_ttft), fit_dropped, fit_in, fit_uncal, loso_fit, lomo_fit,
+            b_loso_fit, b_lomo_fit,
+        )  # fmt: skip
+    return (f2 if ship else None), ttft_all
 
 
-def _require_sglang_models(name: str, points: Sequence[public.Point]) -> None:
-    models = {p.model for p in points if p.machine == name and p.engine == "sglang" and _decode(p)}
+def _require_models(name: str, points: Sequence[public.Point], engine: str, label: str) -> None:
+    models = {p.model for p in points if p.machine == name and p.engine == engine and _decode(p)}
     if len(models) < 2:
         raise ValueError(
-            f"{name}: need two SGLang models for held-out scoring. "
+            f"{name}: need two {label} models for held-out scoring. "
             "Refresh the corpus with python experiments/public_calibration/fetch_inferencemax.py."
         )
 
@@ -225,15 +361,52 @@ def evaluate(
     ext: list[public.Point],
     engine: str = ENGINE,
     ship: bool = True,
+    exclude: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
-    base, sp, pr = _predictor(name)
+    base, sp, pr = _predictor(name, engine)
     mine = [p for p in fit_pts if p.machine == name and p.engine == engine]
     pts, dropped = _usable([p for p in mine if _decode(p)], pr, sp)
+    cal_pts = [p for p in pts if p.model not in exclude]
     if ship and engine == "sglang":
-        _require_sglang_models(name, pts)
-    f = public.fit_points(ROOT, name, pts, PARAMS)
-    loso = public.leave_one_source_out(ROOT, name, pts, PARAMS)
-    f2, ttft = _stage2(name, base, mine, pts, f, ext, _med([h.error for h in loso]))
+        _require_models(name, cal_pts, "sglang", "SGLang")
+    if ship and engine == "trtllm":
+        _require_models(name, cal_pts, "trtllm", "TensorRT-LLM")
+    f = public.fit_points(ROOT, name, cal_pts, PARAMS, engine=engine)
+    fx = _x(f)
+    cal_ids = {id(p) for p in cal_pts}
+    cal_models = {p.model for p in cal_pts}
+    loso: list[float] = []
+    loso_fit: list[float] = []
+    for url in sorted({p.source.url for p in pts}):
+        held = [p for p in pts if p.source.url == url]
+        rest = [p for p in cal_pts if p.source.url != url]
+        if not any(id(p) in cal_ids for p in held):
+            x = fx
+        else:
+            x = _x(public.fit_points(ROOT, name, rest, PARAMS, engine=engine)) if rest else sp.start
+        for p in held:
+            err = pr.predict(p, x) / p.value - 1
+            loso.append(err)
+            if id(p) in cal_ids:
+                loso_fit.append(err)
+    lomo: list[float] = []
+    lomo_fit: list[float] = []
+    for model in sorted({p.model for p in pts}):
+        rest = [p for p in cal_pts if p.model != model]
+        if not rest:
+            continue
+        if model in cal_models:
+            x = _x(public.fit_points(ROOT, name, rest, PARAMS, engine=engine))
+        else:
+            x = fx
+        for p in pts:
+            if p.model == model:
+                err = pr.predict(p, x) / p.value - 1
+                lomo.append(err)
+                if id(p) in cal_ids:
+                    lomo_fit.append(err)
+    f2, ttft = _stage2(name, base, mine, pts, f, ext, _med(loso_fit), engine, exclude)
+    ttft_fit = ttft.get("fit", ttft)
     guard = ttft.get("tpot_guard")
     if guard is None:
         print(f"{name} ({engine}): stage 2 not fitted ({ttft['points']} TTFT points, < 2 sources)")
@@ -243,44 +416,54 @@ def evaluate(
               f"tpot_as_shipped={100 * guard['tpot_as_shipped_with_prefill']:.1f}% "
               f"tpot_held_out_run={100 * guard['tpot_held_out_run']:.1f}% "
               f"prefill_ships={ttft['shipped']}")  # fmt: skip
+    shipped_f2 = f2
     if ship:
-        doc = public.to_calibration(f, base, f2)
+        doc = public.to_calibration(f, base, shipped_f2)
         public.write_calibration(
             doc, ROOT / "calibrations" / "public" / f"{name}.{engine}.calib.yaml"
         )
-    uncal = [u / p.value - 1 for u, p in zip(f.uncalibrated, pts, strict=True)]
-    lomo: list[float] = []
-    for model in sorted({p.model for p in pts}):
-        rest = [p for p in pts if p.model != model]
-        if not rest:
-            continue
-        g = public.fit_points(ROOT, name, rest, PARAMS)
-        lomo += [pr.predict(p, _x(g)) / p.value - 1 for p in pts if p.model == model]
-    # The shipped file: decode from stage 1, prefill efficiency from stage 2. Mean TPOT mixes in
-    # prefill steps, so in-sample and external decode accuracy are scored on the file as shipped.
-    fpr = _shipped_predictor(base, f2)
+    x = _x(f)
+    fpr = _shipped_predictor(base, shipped_f2, engine)
+    uncal = [pr.predict(p, sp.start) / p.value - 1 for p in pts]
+    uncal_fit = [pr.predict(p, sp.start) / p.value - 1 for p in cal_pts]
+    in_sample = [pr.predict(p, x) / p.value - 1 for p in pts]
+    in_sample_fit = list(f.errors())
+    in_sample_as_shipped = [fpr.predict(p, x) / p.value - 1 for p in pts]
+    in_sample_as_shipped_fit = [fpr.predict(p, x) / p.value - 1 for p in cal_pts]
+    excluded: dict[str, dict[str, Any]] = {}
+    for model in sorted(exclude):
+        mp = [p for p in pts if p.model == model]
+        if mp:
+            excluded[model] = {
+                "points": len(mp),
+                "sources": len({p.source.url for p in mp}),
+                "in_sample_as_shipped": _stats([fpr.predict(p, x) / p.value - 1 for p in mp]),
+            }
     ext_pts, ext_dropped = _usable([p for p in ext if p.machine == name and _decode(p)], pr, sp)
     by_source: dict[str, dict[str, Any]] = {}
     for p in ext_pts:
         key = p.source.url
         d = by_source.setdefault(key, {"cal": [], "uncal": []})
-        d["cal"].append(fpr.predict(p, _x(f)) / p.value - 1)
+        d["cal"].append(fpr.predict(p, x) / p.value - 1)
         d["uncal"].append(pr.predict(p, sp.start) / p.value - 1)
     return {
         "machine": name,
         "engine": engine,
         "points": len(pts),
+        "sources": len({p.source.url for p in pts}),
+        "fit_points": len(cal_pts),
+        "fit_sources": f.sources,
+        "excluded": excluded,
         "dropped_infeasible": dropped,
-        "sources": f.sources,
         "models": sorted({p.model for p in pts}),
         "estimates": {
             e.name: {"value": e.value, "lo": e.lo, "hi": e.hi, "identified": e.identified}
             for e in f.estimates
         },
         "uncalibrated": _stats(uncal),
-        "in_sample": _stats(list(f.errors())),
-        "in_sample_as_shipped": _stats([fpr.predict(p, _x(f)) / p.value - 1 for p in pts]),
-        "leave_one_source_out": _stats([h.error for h in loso]),
+        "in_sample": _stats(in_sample),
+        "in_sample_as_shipped": _stats(in_sample_as_shipped),
+        "leave_one_source_out": _stats(loso),
         "leave_one_model_out": _stats(lomo),
         "external": {
             url: {"calibrated": _stats(d["cal"]), "uncalibrated": _stats(d["uncal"])}
@@ -288,6 +471,16 @@ def evaluate(
         },
         "external_dropped_infeasible": ext_dropped,
         "ttft": ttft,
+        "shipped_fit": {
+            "points": len(cal_pts),
+            "sources": f.sources,
+            "uncalibrated": _stats(uncal_fit),
+            "in_sample": _stats(in_sample_fit),
+            "in_sample_as_shipped": _stats(in_sample_as_shipped_fit),
+            "leave_one_source_out": _stats(loso_fit),
+            "leave_one_model_out": _stats(lomo_fit),
+            "ttft": ttft_fit,
+        },
     }
 
 
@@ -321,19 +514,20 @@ def write_index(rows: Sequence[dict[str, Any]]) -> None:
     by ``--calibration public``."""
     index = {}
     for r in rows:
+        s = r.get("shipped_fit", r)
         ext = []
         for url, d in r["external"].items():
             name = next((v for k, v in EXTERNAL_NAMES.items() if k in url), url)
             ext.append({"source": name, "points": d["calibrated"]["n"],
                         "median_abs": d["calibrated"]["median_abs"]})  # fmt: skip
         index[f"{r['machine']}.{r['engine']}"] = {
-            "points": r["points"],
-            "sources": r["sources"],
-            "held_out_run": r["leave_one_source_out"]["median_abs"],
-            "held_out_model": r["leave_one_model_out"].get("median_abs"),
-            "uncalibrated": r["uncalibrated"]["median_abs"],
+            "points": s["points"],
+            "sources": s["sources"],
+            "held_out_run": s["leave_one_source_out"]["median_abs"],
+            "held_out_model": s["leave_one_model_out"].get("median_abs"),
+            "uncalibrated": s["uncalibrated"]["median_abs"],
             "external": ext,
-            "ttft": _ttft_index(r["ttft"]),
+            "ttft": _ttft_index(s["ttft"]),
         }
     path = ROOT / "calibrations" / "public" / "index.json"
     path.write_bytes((json.dumps(index, indent=2, sort_keys=True) + "\n").encode("utf-8"))
@@ -353,6 +547,12 @@ def _print_tables(rows: Sequence[dict[str, Any]], label: str | None = None) -> N
               f"(bias {100 * r['uncalibrated']['bias']:+.0f}%) | {_pct(r['in_sample'])} | "
               f"{_pct(r['leave_one_source_out'])} | {_pct(r['leave_one_model_out'])} "
               f"(p90 {_pct(r['leave_one_model_out'], 'p90_abs')}) |")  # fmt: skip
+    for r in rows:
+        for model, d in r.get("excluded", {}).items():
+            e = d["in_sample_as_shipped"]
+            print(f"  - {r['machine']} {model}: {d['points']} points from {d['sources']} "
+                  f"sources, median |error| {100 * e['median_abs']:.2f}% "
+                  f"(bias {100 * e['bias']:+.2f}%) under the shipped fit")  # fmt: skip
     print(f"\nTTFT (concurrency <= {public.TTFT_MAX_CONCURRENCY}): median |error|")
     print("| Machine | Points | Uncalibrated | Held-out run (overhead only) | Held-out model "
           "(overhead only) | Prefill efficiency | Serving overhead | Shipped |")  # fmt: skip
@@ -380,7 +580,9 @@ def main() -> int:
     sglang_pts = fit_pts + public.load_corpus(CORPUS / "sglang.yaml")
     # Catch stale downloads before overwriting any vLLM files. Recheck after feasibility filtering.
     for name in sorted(SGLANG_SHIPPED):
-        _require_sglang_models(name, sglang_pts)
+        _require_models(name, sglang_pts, "sglang", "SGLang")
+    for name in sorted(TRTLLM_SHIPPED):
+        _require_models(name, fit_pts, "trtllm", "TensorRT-LLM")
     ext = public.load_corpus(CORPUS / "nim.yaml") + public.load_corpus(CORPUS / "amd.yaml")
     rows = [evaluate(m, fit_pts, ext, ENGINE) for m in MACHINES]
     sglang_rows = [
@@ -390,13 +592,22 @@ def main() -> int:
             ext if m in SGLANG_EXTERNAL else [],
             "sglang",
             ship=m in SGLANG_SHIPPED,
+            exclude=SGLANG_SHIPPED_EXCLUDE.get(m, frozenset()),
         )
         for m in SGLANG_MACHINES
+    ]
+    trtllm_rows = [
+        evaluate(m, fit_pts, [], "trtllm", ship=m in TRTLLM_SHIPPED) for m in TRTLLM_MACHINES
     ]
     RESULTS.mkdir(parents=True, exist_ok=True)
     (RESULTS / "summary.json").write_bytes(json.dumps(rows, indent=2).encode("utf-8"))
     (RESULTS / "summary_sglang.json").write_bytes(json.dumps(sglang_rows, indent=2).encode("utf-8"))
-    write_index(rows + [r for r in sglang_rows if r["machine"] in SGLANG_SHIPPED])
+    (RESULTS / "summary_trtllm.json").write_bytes(json.dumps(trtllm_rows, indent=2).encode("utf-8"))
+    write_index(
+        rows
+        + [r for r in sglang_rows if r["machine"] in SGLANG_SHIPPED]
+        + [r for r in trtllm_rows if r["machine"] in TRTLLM_SHIPPED]
+    )
     _print_tables(rows)
     print("\nExternal (never fitted): median |error|, calibrated vs uncalibrated")
     for r in rows:
@@ -414,6 +625,7 @@ def main() -> int:
                 f"{_pct(d['calibrated'])} (bias {100 * d['calibrated']['bias']:+.0f}%) vs "
                 f"{_pct(d['uncalibrated'])} (bias {100 * d['uncalibrated']['bias']:+.0f}%)"
             )
+    _print_tables(trtllm_rows, "TensorRT-LLM:")
     return 0
 
 

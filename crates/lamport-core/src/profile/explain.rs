@@ -56,7 +56,7 @@ pub struct Counterfactual {
     pub rule: String,
     /// The module it failed on.
     pub module: String,
-    /// The field varied: `heads.q`, `heads.kv`, `part` or `in_dim`.
+    /// The field varied: `heads.q`, `heads.kv`, `heads.groups`, `part` or `in_dim`.
     pub field: String,
     /// The model's value.
     pub value: u64,
@@ -170,13 +170,14 @@ impl Profile {
         let mut names = Vec::new();
         expr::names(&rule.check, &mut names);
         let mut out = Vec::new();
-        for field in ["heads.q", "heads.kv", "part", "in_dim"] {
+        for field in ["heads.q", "heads.kv", "heads.groups", "part", "in_dim"] {
             if !names.iter().any(|n| n == field) {
                 continue;
             }
             let value = match field {
                 "heads.q" => u64::from(d.heads.q),
                 "heads.kv" => u64::from(d.heads.kv),
+                "heads.groups" => u64::from(d.heads.groups),
                 "part" => d.parts[0],
                 _ => d.in_dim,
             };
@@ -191,6 +192,10 @@ impl Profile {
                     },
                     "heads.kv" => Override {
                         heads_kv: Some(v),
+                        ..Override::default()
+                    },
+                    "heads.groups" => Override {
+                        heads_groups: Some(v),
                         ..Override::default()
                     },
                     "part" => Override {
@@ -322,7 +327,7 @@ impl EngineTarget {
 pub struct CodesignField {
     /// Module the field belongs to.
     pub module: String,
-    /// The field: `heads.q`, `heads.kv`, `part` or `in_dim`.
+    /// The field: `heads.q`, `heads.kv`, `heads.groups`, `part` or `in_dim`.
     pub field: String,
     /// The model's value.
     pub value: u64,
@@ -347,6 +352,7 @@ fn field_value(d: &Descriptor, field: &str) -> u64 {
     match field {
         "heads.q" => u64::from(d.heads.q),
         "heads.kv" => u64::from(d.heads.kv),
+        "heads.groups" => u64::from(d.heads.groups),
         "part" => d.parts[0],
         _ => d.in_dim,
     }
@@ -358,6 +364,7 @@ fn override_field(field: &str, v: u64) -> Override {
     match field {
         "heads.q" => ov.heads_q = Some(v),
         "heads.kv" => ov.heads_kv = Some(v),
+        "heads.groups" => ov.heads_groups = Some(v),
         "part" => ov.part = Some(v),
         _ => ov.in_dim = Some(v),
     }
@@ -406,7 +413,7 @@ impl EngineTarget {
             .collect();
         let mut out: Vec<CodesignField> = Vec::new();
         for d in self.descriptors.iter() {
-            for field in ["heads.q", "heads.kv", "part", "in_dim"] {
+            for field in ["heads.q", "heads.kv", "heads.groups", "part", "in_dim"] {
                 let Some(f) = self.codesign_field(p, d, field, &plans, limit) else {
                     continue;
                 };

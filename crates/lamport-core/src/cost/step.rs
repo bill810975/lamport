@@ -27,6 +27,7 @@ pub(super) fn class_name(c: TensorClass) -> &'static str {
         TensorClass::Expert => "expert",
         TensorClass::SharedExpert => "shared_expert",
         TensorClass::Router => "router",
+        TensorClass::HashTable => "hash_table",
         TensorClass::Norm => "norm",
         TensorClass::MtpProj => "mtp_proj",
     }
@@ -635,17 +636,21 @@ impl<'a> CostModel<'a> {
     /// prefill in progress.
     #[allow(clippy::cast_precision_loss)]
     fn stored_bytes_with_load(layer: &Layer, load: &StepLoad, state: &State, plan: &Plan) -> f64 {
-        let kv_tok = layer.kv_elements_per_token as f64 * fmt_bytes(plan.kv_format);
+        let kv_byte = fmt_bytes(plan.kv_format);
         let st = layer.state_bytes(fmt_bytes(plan.states_format()));
         let (mut busiest, max_n) = if let Some((c0, r0)) = load.uniform {
             let n = r0 as f64;
-            (sum_repeated(layer.eff(c0), r0) * kv_tok + n * st, n)
+            (
+                sum_repeated(layer.stored_kv_elements(c0), r0) * kv_byte + n * st,
+                n,
+            )
         } else {
             let b = load
                 .ranks
                 .iter()
                 .map(|r| {
-                    r.iter().map(|&c| layer.eff(c)).sum::<f64>() * kv_tok + r.len() as f64 * st
+                    r.iter().map(|&c| layer.stored_kv_elements(c)).sum::<f64>() * kv_byte
+                        + r.len() as f64 * st
                 })
                 .fold(f64::NEG_INFINITY, f64::max);
             let n = load.ranks.iter().map(Vec::len).max().unwrap_or(0) as f64;
@@ -653,16 +658,18 @@ impl<'a> CostModel<'a> {
         };
         if let Some(reserve) = &state.kv_reserve {
             // The rank's requests are a random draw, not the batch's quantiles: hold the
-            // quantile of their stored tokens (this layer's window or chunk applied).
-            let q = if layer.window.is_none() && layer.chunk.is_none() {
-                reserve.context_sum_quantile(max_n)
+            // quantile of their stored elements (this layer's window, chunk or compressor applied).
+            let q = if layer.window.is_none() && layer.chunk.is_none() && layer.compressed.is_none()
+            {
+                reserve.context_sum_quantile(max_n) * layer.kv_elements_per_token as f64
             } else {
-                reserve.sum_quantile(max_n, |c| layer.eff(c))
+                reserve.sum_quantile(max_n, |c| layer.stored_kv_elements(c))
             };
-            busiest = busiest.max(q * kv_tok + max_n * st);
+            busiest = busiest.max(q * kv_byte + max_n * st);
         }
         let prefill = if state.prefill_tokens > 0 { st } else { 0.0 }
-            + layer.eff((state.prefill_context + state.prefill_tokens) as f64) * kv_tok;
+            + layer.stored_kv_elements((state.prefill_context + state.prefill_tokens) as f64)
+                * kv_byte;
         (busiest + prefill) * layer.kv_share(plan.tp)
     }
 
@@ -676,20 +683,30 @@ impl<'a> CostModel<'a> {
         } else {
             0.0
         };
+        let one = |c: f64| -> (f64, f64) {
+            match layer.compressed {
+                // Compressed layers (DeepSeek-V4): `eff_read` entries of the window/compressed
+                // main cache (`main_kv` elements each) and the compressed index entries scored
+                // (`index_kv` elements each); the entry widths come from the layer's cache shape.
+                Some(_) => (layer.eff_read(c), layer.index_read_tokens(c)),
+                None => (layer.eff_read(c), c),
+            }
+        };
         let (main, index, req_base) = if let Some((c0, r0)) = load.uniform {
             let n = r0 as f64;
-            (
-                sum_repeated(layer.eff_read(c0), r0) + layer.eff_read(pre),
-                sum_repeated(c0, r0) + pre,
-                n,
-            )
+            let (m0, i0) = one(c0);
+            let (mp, ip) = one(pre);
+            (sum_repeated(m0, r0) + mp, sum_repeated(i0, r0) + ip, n)
         } else {
             let ctx = &load.ranks[load.slow_idx];
-            (
-                ctx.iter().map(|&c| layer.eff_read(c)).sum::<f64>() + layer.eff_read(pre),
-                ctx.iter().sum::<f64>() + pre,
-                ctx.len() as f64,
-            )
+            let (mut m, mut ix) = (0.0, 0.0);
+            for &c in ctx {
+                let (a, b) = one(c);
+                m += a;
+                ix += b;
+            }
+            let (mp, ip) = one(pre);
+            (m + mp, ix + ip, ctx.len() as f64)
         };
         let requests = req_base + if load.prefill { 1.0 } else { 0.0 };
         ((main * layer.main_kv() as f64 + index * layer.index_kv as f64)
@@ -710,7 +727,7 @@ impl<'a> CostModel<'a> {
         let wb = fmt_bytes(plan.weight_format);
         let mut dense = IndexedAccum::default();
         for t in &layer.tensors {
-            if t.shard == Shard::Expert {
+            if t.shard == Shard::Expert || t.class == TensorClass::HashTable {
                 continue;
             }
             #[allow(clippy::cast_precision_loss)]
@@ -1128,7 +1145,10 @@ impl<'a> CostModel<'a> {
         let mm: f64 = layer
             .tensors
             .iter()
-            .filter(|t| t.shard != Shard::Expert && t.class != TensorClass::Norm)
+            .filter(|t| {
+                t.shard != Shard::Expert
+                    && !matches!(t.class, TensorClass::Norm | TensorClass::HashTable)
+            })
             .map(|t| t.params as f64 * layer.shard_factor(t, plan.tp))
             .sum();
         let mut expert_flops = 0.0;
@@ -1158,12 +1178,28 @@ impl<'a> CostModel<'a> {
                 ctx.iter().sum::<f64>(),
             )
         };
-        let mut attn =
-            (eff_sum * layer.attn_flops_decode as f64 + ctx_sum * layer.index_flops as f64) * per;
+        // Compressed layers (DeepSeek-V4): the CSA indexer scores the compressed index entries
+        // (`ratio` tokens each), so its scoring count is the entries, not every token.
+        let index_decode = match layer.compressed {
+            Some(_) if layer.topk.is_some() => {
+                if let Some((c0, r0)) = load.uniform {
+                    sum_repeated(layer.index_read_tokens(c0), r0)
+                } else {
+                    load.ranks[load.slow_idx]
+                        .iter()
+                        .map(|&c| layer.index_read_tokens(c))
+                        .sum::<f64>()
+                }
+            }
+            _ => ctx_sum,
+        };
+        let mut attn = (eff_sum * layer.attn_flops_decode as f64
+            + index_decode * layer.index_flops as f64)
+            * per;
         if prefill > 0 {
             let (n, c0) = (prefill as f64, state.prefill_context as f64);
             attn += layer.prefill_pairs(n, c0) * layer.attn_flops_prefill as f64
-                + (n * c0 + n * n / 2.0) * layer.index_flops as f64;
+                + index_prefill_queries(n, c0, layer) * layer.index_flops as f64;
         }
         attn += (n_decode + prefill as f64) * layer.state_flops as f64;
         attn /= f64::from(plan.tp);
@@ -1941,7 +1977,28 @@ impl<'a> CostModel<'a> {
     }
 }
 
-/// True when two layers are structurally identical (every field except `index`).
+/// Indexer queries a prefill chunk of `n` tokens after `c0` cached ones scores, in entries of the
+/// layer's index: every query scores the index keys before it for DeepSeek-V3.2; on a DeepSeek-V4
+/// CSA layer, each query scores the compressed entries already pooled, `∫ floor(x / ratio) dx`
+/// over the chunk. HCA and window-only layers have no indexer (0).
+fn index_prefill_queries(n: f64, c0: f64, layer: &Layer) -> f64 {
+    match layer.compressed {
+        Some(cr) if layer.topk.is_some() => {
+            let r = f64::from(cr.ratio.max(1));
+            let f = |t: f64| {
+                if t <= 0.0 {
+                    return 0.0;
+                }
+                let m = (t / r).floor();
+                r * m * (m - 1.0) / 2.0 + m * (t - m * r)
+            };
+            f(c0 + n) - f(c0)
+        }
+        Some(_) => 0.0,
+        None => n * c0 + n * n / 2.0,
+    }
+}
+
 fn same_layer_structure(a: &Layer, b: &Layer) -> bool {
     let Layer {
         index: _,
@@ -1956,6 +2013,8 @@ fn same_layer_structure(a: &Layer, b: &Layer) -> bool {
         topk,
         index_kv,
         index_flops,
+        compressed,
+        compressed_entry,
         ssm_state,
         conv_state,
         state_flops,
@@ -1972,6 +2031,8 @@ fn same_layer_structure(a: &Layer, b: &Layer) -> bool {
         && *topk == b.topk
         && *index_kv == b.index_kv
         && *index_flops == b.index_flops
+        && *compressed == b.compressed
+        && *compressed_entry == b.compressed_entry
         && *ssm_state == b.ssm_state
         && *conv_state == b.conv_state
         && *state_flops == b.state_flops
@@ -2176,6 +2237,8 @@ mod tests {
             topk: None,
             index_kv: 0,
             index_flops: 0,
+            compressed: None,
+            compressed_entry: 0,
             ssm_state: 0,
             conv_state: 0,
             state_flops: 0,

@@ -18,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[2]
 H100X8 = ROOT / "machines" / "h100x8-nvlink.yaml"
 SN40L8 = ROOT / "machines" / "sn40l-8.yaml"
 LLAMA8 = ROOT / "models" / "llama-3.1-8b"
-WORKLOAD = ROOT / "workloads" / "azure-code-2023.yaml"
+# Pre-0.5.0 lognormal azure-code: its tight-TPOT verdict is "disaggregate" (test fixture).
+WORKLOAD = ROOT / "tests" / "python" / "fixtures" / "azure-code-lognormal.yaml"
 SCHEMA = json.loads((ROOT / "schemas" / "deployment-v2.json").read_text(encoding="utf-8"))
 
 
@@ -65,7 +66,10 @@ def test_records_match_the_schema_and_their_layouts(
     for rec in (*single.values(), paired):
         jsonschema.validate(rec, SCHEMA)
         cap = {r["name"]: r["instances"] * r["requests_per_s_per_instance"] for r in rec["roles"]}
-        assert rec["prediction"]["requests_per_s"] == pytest.approx(min(cap.values()))
+        # The roles' capacities bound the rate; below them the KV link binds (#317).
+        rate, least = rec["prediction"]["requests_per_s"], min(cap.values())
+        assert rate <= least * (1 + 1e-9)
+        assert rec["prediction"].get("binding_link") == "kv" or rate == pytest.approx(least)
         assert rec["prediction"]["binding_role"] == min(cap, key=lambda k: cap[k])
         for r in rec["roles"]:
             s = r["plan"]["split"]

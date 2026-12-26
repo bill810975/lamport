@@ -44,6 +44,17 @@ preempts on overflow, which this simulator doesn't model, so admission here can 
 same or later. A request that can't fit even alone is rejected and never completes; so is one
 whose prompt a prefill instance can't hold.
 
+Prefix cache (decision 0019): a colocated or prefill instance with ``prefix`` serves that
+many tokens of each prompt it is given from its cache, so only the rest is prefilled (the
+sizers give the share the workload's curve predicts at the instance's cache). For a trace
+replay, requests carry their prefix blocks (``Req.blocks``) and an instance with a ``cache``
+(:class:`BlockCache`, LRU) serves the leading blocks it holds; such requests go to the
+instance with the least work after taking them, its outstanding tokens plus the prompt's
+uncached ones (as NVIDIA Dynamo's KV router weighs overlap against load); a prompt's blocks
+enter the cache when its prefill finishes. With a lower tier (``restore`` for the analytic
+share, or a ``BlockCache`` with a ``fast`` part for a replay), a request whose cached prefix
+reaches into the lower tier joins the instance's queue only once that KV has been read back.
+
 Approximations: when a step prefills pieces of several prompts, the cost model sees one prefill
 of their total tokens at their token-weighted mean context; a prompt is prefilled before its
 decode starts (no preemption).
@@ -55,7 +66,7 @@ import heapq
 import json
 import math
 import random
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, NamedTuple
@@ -80,6 +91,8 @@ class Req:
     prefill_done: float | None = None  # prefill-and-decode only: when the prompt finished
     kv_arrival: float | None = None  # and when its KV reached the decode instance
     rejected: bool = False  # too long for the instance it was routed to; never served
+    blocks: tuple[int, ...] | None = None  # trace replay: the prompt's prefix-block hashes
+    cached: int = 0  # prompt tokens the instance's prefix cache served
 
 
 class Wire(NamedTuple):
@@ -95,19 +108,82 @@ class Wire(NamedTuple):
 
 
 @dataclass(eq=False)
+class Fabric:
+    """Bandwidth shared by every transfer on the links that name it (one graph link's
+    ``bytes_per_s`` in one direction)."""
+
+    bytes_per_s: float
+
+    def __post_init__(self) -> None:
+        if not self.bytes_per_s > 0:
+            raise ValueError("a fabric's bandwidth must be positive")
+
+
+@dataclass(eq=False)
 class Link:
     """A KV link from prefill instances to decode instances, as a queued resource:
-    ``lane_bytes_per_s`` per device at each end, ``fabric_bytes_per_s`` shared by every
-    transfer on the link (unlimited if the link is only its lanes), and ``wire(prompt)`` the
-    hand-off of one prompt."""
+    ``lane_bytes_per_s`` per device at each end, the ``fabric`` its transfers share with any
+    other link on it (``None``: the link is only its lanes), and ``wire(prompt)`` the hand-off
+    of one prompt."""
 
     lane_bytes_per_s: float
     wire: Callable[[int], Wire]
-    fabric_bytes_per_s: float = math.inf
+    fabric: Fabric | None = None
 
     def __post_init__(self) -> None:
-        if not self.lane_bytes_per_s > 0 or not self.fabric_bytes_per_s > 0:
+        if not self.lane_bytes_per_s > 0:
             raise ValueError("a link's bandwidth must be positive")
+
+
+class BlockCache:
+    """An LRU cache of prefix blocks: ``capacity`` blocks of ``block_tokens`` tokens. With
+    ``fast`` blocks of it in the KV tier, the most recent ``fast`` blocks are there and the rest
+    in the lower tier (one LRU split by recency: what a cache of ``fast`` blocks alone would
+    hold is exactly the fast part)."""
+
+    def __init__(self, capacity: int, block_tokens: int, fast: int | None = None) -> None:
+        self.capacity, self.block_tokens = capacity, block_tokens
+        self.fast_capacity = capacity if fast is None else min(fast, capacity)
+        self.fast: OrderedDict[int, None] = OrderedDict()  # most recent last
+        self.slow: OrderedDict[int, None] = OrderedDict()
+
+    @property
+    def blocks(self) -> list[int]:
+        """Every cached block, least recent first."""
+        return [*self.slow, *self.fast]
+
+    def match(self, blocks: Sequence[int]) -> int:
+        """How many of ``blocks``' leading blocks are cached."""
+        k = 0
+        for b in blocks:
+            if b not in self.fast and b not in self.slow:
+                break
+            k += 1
+        return k
+
+    def lookup(self, blocks: Sequence[int]) -> tuple[int, int]:
+        """:meth:`match`, and how many of those come from the lower tier; the matched blocks
+        become the most recent (those from the lower tier move up into the KV tier)."""
+        k = self.match(blocks)
+        slow = sum(1 for b in blocks[:k] if b in self.slow)
+        self._touch(blocks[:k])
+        return k, slow
+
+    def insert(self, blocks: Sequence[int]) -> None:
+        """Mark every block used, adding the missing ones and evicting the least recent."""
+        self._touch(blocks)
+
+    def _touch(self, blocks: Sequence[int]) -> None:
+        # Tail first, so the prefix's head is the most recent (engines evict the tail first).
+        for b in reversed(blocks):
+            self.slow.pop(b, None)
+            self.fast.pop(b, None)
+            self.fast[b] = None
+        while len(self.fast) > self.fast_capacity:
+            b, _ = self.fast.popitem(last=False)
+            self.slow[b] = None
+        while len(self.fast) + len(self.slow) > self.capacity:
+            self.slow.popitem(last=False)
 
 
 @dataclass
@@ -122,9 +198,24 @@ class Instance:
     # (prefill on one machine file, decode on another); ``None`` uses the run's.
     step_time: StepTime | None = None
     # Devices (the instance's lanes on a link), and for a prefill instance the link its KV
-    # leaves on; ``None`` hands off by the run's ``transfer_s`` delay.
+    # leaves on; ``None`` hands off by a delay: ``transfer_s`` if given, else the run's.
     devices: int = 1
     link: Link | None = None
+    transfer_s: Callable[[int], float] | None = None
+    # A prefill instance's decode instances (``None``: every decode instance of the run).
+    targets: list[Instance] | None = None
+    # Work per second, in the tokens ``load`` counts: routing picks the instance that would
+    # drain its load soonest. Equal speeds route by load alone.
+    speed: float = 1.0
+    # Prefix cache: the tokens of a prompt it serves (the analytic share), or, for requests
+    # with blocks, an LRU block cache.
+    prefix: Callable[[int], int] | None = None
+    cache: BlockCache | None = None
+    expert_popularity: tuple[float, ...] | None = None
+    # Seconds a request's cached KV takes to come back from the lower tier: for ``prefix``,
+    # a function of the prompt; for a ``cache``, seconds per block read from its lower tier.
+    restore: Callable[[int], float] | None = None
+    restore_per_block_s: float = 0.0
     queue: deque[Req] = field(default_factory=deque)
     incoming: list[Req] = field(default_factory=list)  # decode: KV on its way here
     running: list[Req] = field(default_factory=list)
@@ -169,14 +260,16 @@ def cached(step_time: StepTime, quantum: int = 128) -> StepTime:
     ``quantum`` 0 disables it."""
     if quantum <= 0:
         return step_time
-    memo: dict[tuple[str, int, int, int, int, float], float | None] = {}
+    memo: dict[tuple[str, int, int, int, int, float, tuple[float, ...] | None], float | None] = {}
 
     def f(plan_json: str, state_json: str) -> float | None:
         st = json.loads(state_json)
         ctx = st["contexts"]
+        pop = st.get("expert_popularity")
         key = (plan_json, len(ctx), round(sum(ctx) / quantum), st.get("prefill_tokens", 0),
                round(st.get("prefill_context", 0) / quantum),
-               st.get("prefill_images", 0.0))  # fmt: skip
+               st.get("prefill_images", 0.0),
+               None if pop is None else tuple(pop))  # fmt: skip
         if key not in memo:
             memo[key] = step_time(plan_json, state_json)
         return memo[key]
@@ -188,6 +281,8 @@ def _fits(step_time: StepTime, inst: Instance, reqs: Sequence[Req]) -> bool:
     """Whether ``reqs`` fit the instance's KV together at their final lengths (prompt plus
     output): the cost model gives a finite decode step for that batch."""
     state = {"contexts": [float(r.prompt + r.output) for r in reqs]}
+    if inst.expert_popularity is not None:
+        state["expert_popularity"] = list(inst.expert_popularity)
     t = step_time(inst.plan_json, json.dumps(state))
     return t is not None and math.isfinite(t)
 
@@ -196,6 +291,8 @@ def _prompt_fits(step_time: StepTime, inst: Instance, r: Req) -> bool:
     """Whether a prefill instance can hold ``r``'s whole prompt in KV (its last prefill token
     at the prompt's full context)."""
     state = {"contexts": [1.0], "prefill_tokens": 1, "prefill_context": r.prompt - 1}
+    if inst.expert_popularity is not None:
+        state["expert_popularity"] = list(inst.expert_popularity)
     t = step_time(inst.plan_json, json.dumps(state))
     return t is not None and math.isfinite(t)
 
@@ -241,6 +338,8 @@ def _batch(inst: Instance, now: float,
         pieces.append((r, n))
         room -= n
     state: dict[str, Any] = {"contexts": contexts or [1.0]}
+    if inst.expert_popularity is not None:
+        state["expert_popularity"] = list(inst.expert_popularity)
     if pieces:
         total_prefill = sum(n for _, n in pieces)
         state["prefill_tokens"] = total_prefill
@@ -326,11 +425,17 @@ def _pct(xs: Sequence[float], q: float) -> float:
 class _Run:
     """Event loop state: a heap of (time, order, type, payload); type 0 = arrival, 1 = step
     end, 2 = KV arrives at a decode instance, 3 = the next transfer on the links finishes
-    (stale unless its payload is the current ``net_version``)."""
+    (stale unless its payload is the current ``net_version``), 4 = a request's cached KV is
+    back from the lower tier and it joins its instance's queue."""
 
     def __init__(self, step_time: StepTime, instances: list[Instance],
                  transfer_s: Callable[[int], float]) -> None:  # fmt: skip
         self.step_time, self.transfer_s = step_time, transfer_s
+        # Routing ties go to the instance given the fewest requests so far, then to the one
+        # listed first (not to its address, so runs repeat): idle instances share arrivals, as
+        # a round-robin router's would, instead of the first idle one taking them all.
+        self.order_of = {id(i): n for n, i in enumerate(instances)}
+        self.given = dict.fromkeys(self.order_of, 0)
         self.front = [i for i in instances if i.kind in ("colocated", "prefill")]
         self.decode = [i for i in instances if i.kind == "decode"]
         self.events: list[tuple[float, int, int, Any]] = []
@@ -340,7 +445,7 @@ class _Run:
         self.flows: list[_Flow] = []  # transfers in flight on every link
         self.net_time = 0.0
         self.net_version = 0
-        self.ports: dict[tuple[int, int], _Port] = {}  # (instance, link) lanes
+        self.ports: dict[tuple[int, float], _Port] = {}  # (instance, lane rate) lanes
         self.fabrics: dict[int, _Port] = {}
 
     def push(self, t: float, typ: int, payload: Any) -> None:
@@ -374,21 +479,61 @@ class _Run:
         inst.steps += 1
         self.push(now + t, 1, (inst, pieces, decoding))
 
+    def _rank(self, i: Instance) -> tuple[float, int, int]:
+        """Routing order: the soonest to drain its outstanding work, then the fewest requests
+        given, then list order."""
+        return i.load() / i.speed, self.given[id(i)], self.order_of[id(i)]
+
     def route(self, pool: list[Instance], r: Req, now: float, *, start: bool = True) -> Instance:
-        inst = min(pool, key=lambda i: (i.load(), id(i)))
+        if r.blocks is not None and any(i.cache is not None for i in pool):
+            blocks = r.blocks
+
+            def after(i: Instance) -> tuple[float, int, int]:
+                hit = i.cache.match(blocks) * i.cache.block_tokens if i.cache else 0
+                return ((i.load() + max(1, r.prompt - hit)) / i.speed, self.given[id(i)],
+                        self.order_of[id(i)])  # fmt: skip
+
+            inst = min(pool, key=after)
+        else:
+            inst = min(pool, key=self._rank)
+        self.given[id(inst)] += 1
         if inst.kind == "prefill" and not _prompt_fits(inst.step_time or self.step_time, inst, r):
             self._reject(r, now)  # the prompt's KV doesn't fit this instance at all
             return inst
+        if inst.kind in ("colocated", "prefill"):
+            delay = self._serve_cached(inst, r)
+            if delay > 0:  # it joins the queue once its KV is back from the lower tier
+                self.push(now + delay, 4, (inst, r))
+                return inst
         inst.queue.append(r)
         if start:
             self.start(inst, now)
         return inst
+
+    @staticmethod
+    def _serve_cached(inst: Instance, r: Req) -> float:
+        """Start ``r``'s prefill after the prefix the instance's cache holds (at least one
+        token is always computed); returns the seconds its KV takes to come back from the
+        lower tier."""
+        got, delay = 0, 0.0
+        if r.blocks is not None and inst.cache is not None:
+            k, slow = inst.cache.lookup(r.blocks)
+            got = k * inst.cache.block_tokens
+            delay = slow * inst.restore_per_block_s
+        elif inst.prefix is not None:
+            got = inst.prefix(r.prompt)
+            if inst.restore is not None:
+                delay = inst.restore(r.prompt)
+        r.cached = r.prefilled = max(0, min(r.prompt - 1, got))
+        return delay
 
     def step_end(self, inst: Instance, pieces: list[tuple[Req, int]], decoding: list[Req],
                  now: float) -> None:  # fmt: skip
         inst.busy_until = None
         for r, n in pieces:
             r.prefilled += n
+            if r.prefilled >= r.prompt and inst.cache is not None and r.blocks is not None:
+                inst.cache.insert(r.blocks)
         for r in decoding:
             r.generated += 1
             if r.first_token is None:
@@ -408,27 +553,30 @@ class _Run:
                 inst.queue.remove(r)
                 r.prefill_done = now
                 if inst.link is None:
-                    self.push(now + self.transfer_s(r.prompt), 2, r)
+                    delay = (inst.transfer_s or self.transfer_s)(r.prompt)
+                    self.push(now + delay, 2, r if inst.targets is None else (r, inst.targets))
                 else:
                     self.send(inst, inst.link, r, now)
         inst.running = [r for r in inst.running if r.finish is None]
         self.start(inst, now)
 
     def _port(self, inst: Instance, link: Link) -> _Port:
-        key = (id(inst), id(link))
+        # An instance's lanes are its own, whichever link uses them (at that link's rate).
+        key = (id(inst), link.lane_bytes_per_s)
         if key not in self.ports:
             self.ports[key] = _Port(inst.devices * link.lane_bytes_per_s)
         return self.ports[key]
 
     def send(self, src: Instance, link: Link, r: Req, now: float) -> None:
-        """Start ``r``'s KV transfer to the least-loaded decode instance."""
-        dst = min(self.decode, key=lambda i: (i.load(), id(i)))
+        """Start ``r``'s KV transfer to the least-loaded of ``src``'s decode instances."""
+        dst = min(src.targets or self.decode, key=self._rank)
+        self.given[id(dst)] += 1
         dst.incoming.append(r)
         ports = [self._port(src, link), self._port(dst, link)]
-        if math.isfinite(link.fabric_bytes_per_s):
-            if id(link) not in self.fabrics:
-                self.fabrics[id(link)] = _Port(link.fabric_bytes_per_s)
-            ports.append(self.fabrics[id(link)])
+        if link.fabric is not None:
+            if id(link.fabric) not in self.fabrics:
+                self.fabrics[id(link.fabric)] = _Port(link.fabric.bytes_per_s)
+            ports.append(self.fabrics[id(link.fabric)])
         self._advance(now)
         self.flows.append(_Flow(r, dst, tuple(ports), link.wire(r.prompt), now))
         self._reschedule(now)
@@ -473,18 +621,23 @@ class _Run:
                 started.add(id(inst))
                 self.start(inst, now)
 
-    def kv_arrives(self, payload: Req | tuple[Req, Instance], now: float) -> None:
+    def kv_arrives(self, payload: Req | tuple[Req, Instance | list[Instance]],
+                   now: float) -> None:  # fmt: skip
         """A request's KV reaches the decode side: the instance chosen when its transfer
-        started, or (a delay hand-off) the least-loaded one now."""
-        if isinstance(payload, tuple):
-            r, dst = payload
-            dst.incoming.remove(r)
-            r.kv_arrival = now
-            dst.queue.append(r)
-            self.start(dst, now)
-        else:
+        started, or (a delay hand-off) the least-loaded of its prefill instance's targets, or
+        of every decode instance."""
+        if not isinstance(payload, tuple):
             payload.kv_arrival = now
             self.route(self.decode, payload, now)
+            return
+        r, dst = payload
+        r.kv_arrival = now
+        if isinstance(dst, list):
+            self.route(dst, r, now)
+            return
+        dst.incoming.remove(r)
+        dst.queue.append(r)
+        self.start(dst, now)
 
     def _reject(self, r: Req, now: float) -> None:
         r.rejected = True
@@ -519,6 +672,10 @@ class _Run:
             elif typ == 3:
                 if payload == self.net_version:
                     self.transfers_end(now)
+            elif typ == 4:  # a request's cached KV is back from the lower tier
+                inst, r = payload
+                inst.queue.append(r)
+                self.start(inst, now)
             else:
                 inst, pieces, decoding = payload
                 self.step_end(inst, pieces, decoding, now)

@@ -16,7 +16,7 @@ request lengths and serving overhead. The existing shipped calibration stays fix
 so only the **additional** fit is held out. Each fold discards its temporary fits.
 This command never writes the high-load replay or calls its scorer.
 
-On the 2026-12-17 snapshot (file SHA-256 `5558c8a165f71cc6652a86bd6cbdbe5a359244f417bca10690eb597ce473bb8c`),
+On the 2026-12-17 snapshot (file SHA-256 `ca104b891578355449432008b0355724ed04761af682b1cb3fbe0b11a22d50a4`),
 four of twelve sweeps had a usable fit from another sweep. Values are the median of
 absolute relative errors over the **profiled rows** of each held-out run.
 
@@ -124,7 +124,7 @@ lamport calibrate public calibrations/public/corpus/inferencemax.yaml \
   --machine mi355x8-xgmi --engine sglang --held-out -o mi355x-check.yaml
 ```
 
-Expect 55 TPOT points, eight sources and no infeasible rows. Compare `data_sha256` with
+Expect 75 TPOT points, ten sources and no infeasible rows. Compare `data_sha256` with
 [the shipped file](../../calibrations/public/mi355x8-xgmi.sglang.calib.yaml).
 For the model folds and TTFT gate, `python experiments/public_calibration/evaluate.py`
 refits **all** machines and writes `results/public_calibration/summary_sglang.json`.
@@ -143,23 +143,41 @@ These are third-party single-node measurements. No chart interpolation or local 
 | 05-19 | Qwen BF16 | 8 | 1k/1k, 8k/1k | 14 | [412831](https://inferencex.semianalysis.com/api/v1/reproduce?id=412831) | [d432bc5](https://github.com/SemiAnalysisAI/InferenceX/blob/d432bc560f6445d573c20eaf9c0a48ce6a5fcb97/benchmarks/single_node/qwen3.5_bf16_mi355x.sh) |
 | 05-27 | R1 FP8 | 8 | 1k/1k | 5 | [415864](https://inferencex.semianalysis.com/api/v1/reproduce?id=415864) | [7a8a5ab](https://github.com/SemiAnalysisAI/InferenceX/blob/7a8a5ab133f20911b7f43d4e70787890e5dfa293/benchmarks/single_node/dsr1_fp8_mi355x.sh) |
 | 07-05 | Qwen FP8 | 4 | 1k/1k | 7 | [432875](https://inferencex.semianalysis.com/api/v1/reproduce?id=432875) | [8616af6](https://github.com/SemiAnalysisAI/InferenceX/blob/8616af618d179d72117eb97dc5b97e154c02b2a1/benchmarks/single_node/fixed_seq_len/qwen3.5_fp8_mi355x.sh) |
+| 07-16 | Qwen MXFP4 | 2, 4 | 1k/1k | 10 | [435804](https://inferencex.semianalysis.com/api/v1/reproduce?id=435804) | [29333759620/attempts/1](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/29333759620/attempts/1) |
 | 09-25 | Qwen FP8 | 4 | 8k/1k | 7 | [443137](https://inferencex.semianalysis.com/api/v1/reproduce?id=443137) | [5b52e4a](https://github.com/SemiAnalysisAI/InferenceX/blob/5b52e4a44a62a32edbc12030ad0f3fee93778db0/benchmarks/single_node/srt-slurm-recipes/qwen3.5/sglang/mi355x-fp8/8k1k.yaml) |
+| 09-29 | Qwen MXFP4-AttnFP8-V2 | 2, 4 | 8k/1k | 10 | [443533](https://inferencex.semianalysis.com/api/v1/reproduce?id=443533) | [36507377618/attempts/1](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/36507377618/attempts/1) |
 | 10-22 | R1 FP8 | 4, 8 | 8k/1k | 7 | [446026](https://inferencex.semianalysis.com/api/v1/reproduce?id=446026) | [b27ceca](https://github.com/SemiAnalysisAI/InferenceX/blob/b27ceca91715492abc2ff63a823def32b430f371/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/dsr1/sglang/mi355x-fp8/8k1k.yaml) |
 
 For each launch check `logs.engine.engine_args.args`. All use PP, EP and DP of one.
-DeepSeek-R1-0528 specifies `kv_cache_dtype=fp8_e4m3`. Qwen3.5-397B-A17B uses `auto`,
-modelled as BF16 from the [text dtype](https://huggingface.co/Qwen/Qwen3.5-397B-A17B-FP8/blob/main/config.json)
+DeepSeek-R1-0528 specifies `kv_cache_dtype=fp8_e4m3`. Qwen3.5-397B-A17B uses `auto` except the
+AttnFP8-V2 checkpoint (`fp8_e4m3`, below), modelled as BF16 from the
+[text dtype](https://huggingface.co/Qwen/Qwen3.5-397B-A17B-FP8/blob/main/config.json)
 and [SGLang's fallback without KV quantization](https://github.com/sgl-project/sglang/blob/v0.5.14/python/sglang/srt/model_executor/model_runner.py#L2337-L2356).
 The FP8 checkpoint has unquantized modules. A single weight format approximates it.
-The two FP4 sweeps used different attention and cache formats and are excluded.
+The two FP4 sweeps encode their mixed formats physically. The
+[MXFP4 checkpoint](https://huggingface.co/amd/Qwen3.5-397B-A17B-MXFP4/blob/main/config.json)
+has `global_quant_config.weight.dtype=fp4` with no layer overrides and leaves
+`kv_cache_dtype=auto`; each point records `weight_format=mxfp4`, `kv_format=bf16`. The
+[AttnFP8-V2 checkpoint](https://huggingface.co/amd/Qwen3.5-397B-A17B-MXFP4-AttnFP8-V2/blob/main/config.json)
+has FP8 attention projections (`*linear_attn*` and `*self_attn*`) with MXFP4 elsewhere, and
+launches with `kv_cache_dtype=fp8_e4m3`; each point records `weight_format=fp8`,
+`expert_format=mxfp4`, `kv_format=fp8`. That tuple models non-expert weights as FP8 while the
+checkpoint's attention projections are FP8 and its other linear layers are MXFP4.
 The [workflow ratio](https://github.com/SemiAnalysisAI/InferenceX/blob/8616af618d179d72117eb97dc5b97e154c02b2a1/.github/workflows/benchmark-tmpl.yml#L95)
 and [length sampler](https://github.com/SemiAnalysisAI/InferenceX/blob/8616af618d179d72117eb97dc5b97e154c02b2a1/utils/bench_serving/benchmark_serving.py#L228-L235)
 give a nominal mean of 0.9 times each length. The exact per-request draws are unknown.
 
+On the 2026-12-17 file, `python experiments/public_calibration/evaluate.py` gives 75 points
+from 10 sources: held-out-run error 21.06% -> 14.86% and held-out-model error 13.33%
+(p90 46.30%) -> 9.33% (p90 35.76%), with in-sample error 18.74% -> 13.55%. The 39
+low-concurrency TTFT points no longer ship a fitted prefill efficiency: by run it is 43.92%
+against 33.81% for overhead alone, and by model 36.33% against 32.30%, with 122 ms serving
+overhead.
+
 ## MI325X SGLang
 
 Regenerate the 2026-12-17 file even if you have the earlier 3,462-point download.
-The file now has 3,552 points. The vLLM rows used by the transfer check above are unchanged.
+The file now has 3,819 points. The vLLM rows include the [gpt-oss KV update](#gpt-oss-kv).
 
 ```sh
 python experiments/public_calibration/fetch_inferencemax.py
@@ -201,3 +219,149 @@ in both weight formats. We model this as BF16 using the same dtype assumption
 and length convention documented for [MI355X](#mi355x-sglang). The nominal lengths
 do not recover individual request draws. These two models offer limited evidence
 about transfer to other architectures, especially for TTFT.
+
+## gpt-oss KV
+
+Regenerate the 2026-12-17 file even if you have the earlier 3,552-point download.
+The file now has 3,819 points and SHA-256
+`ca104b891578355449432008b0355724ed04761af682b1cb3fbe0b11a22d50a4`. The 168 B200 vLLM
+gpt-oss-120b rows record `kv_format: fp8` instead of `bf16`; the point keys are unchanged.
+
+The two B200 vLLM gpt-oss-120b runs in the snapshot pass `--kv-cache-dtype fp8` in
+their stored reproduce logs (`logs.engine.engine_args.args.kv_cache_dtype`), so the
+fetcher keys the FP8 KV format on those run URLs:
+
+| 2026 | Engine image | Nominal ISL/OSL | Example launch | Run source |
+|---|---|---|---|---|
+| 02-25 | `vllm/vllm-openai:v0.15.1` | 1k/8k | [95631](https://inferencex.semianalysis.com/api/v1/reproduce?id=95631) | [22411520603](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/22411520603/attempts/2) |
+| 05-31 | `vllm/vllm-openai:v0.22.0` | 1k/1k and 8k/1k | [417466](https://inferencex.semianalysis.com/api/v1/reproduce?id=417466) | [26696226421](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/26696226421/attempts/1) |
+
+The 10 other vLLM gpt-oss-120b runs in the snapshot (H100, H200, MI300X, MI325X and
+MI355X) log their non-default arguments and omit `--kv-cache-dtype`, so they keep
+the BF16 default. The 4 TensorRT-LLM runs (B200 and H200) have no logged
+`engine_args`, so they stay out of scope under the per-run logged `engine_args`
+rule; the B200 TensorRT-LLM launchers configure `kv_cache_config: dtype: fp8`, and
+the H200 TensorRT-LLM launchers use `dtype: auto`. This change does not alter
+those runs. The snapshot has no SGLang gpt-oss-120b rows. A new B200 vLLM run
+gets FP8 only if its URL is added to `B200_VLLM_GPT_OSS_FP8_KV` after checking
+its reproduce log.
+
+```sh
+python experiments/public_calibration/fetch_inferencemax.py
+python experiments/public_calibration/evaluate.py
+python experiments/hackathon/score.py transfer
+```
+
+## TensorRT-LLM
+
+Reproduce the 8× B200 or 8× H200 TensorRT-LLM decode fit without writing any other
+calibration.
+
+```sh
+python experiments/public_calibration/fetch_inferencemax.py
+lamport calibrate public calibrations/public/corpus/inferencemax.yaml \
+  --machine b200x8-nvlink --engine trtllm --held-out -o b200-trtllm-check.yaml
+lamport calibrate public calibrations/public/corpus/inferencemax.yaml \
+  --machine h200x8-nvlink --engine trtllm --held-out -o h200-trtllm-check.yaml
+```
+
+For the model folds and the TTFT gate, `python experiments/public_calibration/evaluate.py`
+refits **all** machines and writes `results/public_calibration/summary_trtllm.json`.
+The fetcher applies the same single-node, aggregated, non-speculative filters as the rest
+of the InferenceMAX corpus: TP ≤ 8, one node, decode EP = 1 and no DP attention, no
+speculative decoding or MTP, single-turn without offload, and only checkpoints, machines
+and formats Lamport ships. It keeps 291 TPOT rows (plus 291 TTFT and 291 throughput rows,
+873 points) from 9 Actions runs: 204 TPOT rows on 8× B200 and 87 on 8× H200. Three points
+per machine cannot fit Lamport's memory reserve and are left out of every fit and score;
+the fitted tables use 201 and 84 points. Qwen3.5-397B-A17B TensorRT-LLM rows are excluded
+because that model is included only for the verified B200, MI300X, MI325X and MI355X SGLang
+launches.
+DeepSeek-R1 FP4 rows are excluded because the checkpoint differs by vendor, and MTP rows
+because speculative decoding is excluded.
+
+The API's `precision` field describes the checkpoint, not the KV cache. Each selected run
+was checked against the InferenceX launcher at the run's head commit. `kv_cache_config`
+sets `dtype: fp8` for Llama-3.3-70B (FP8 and NVFP4 weights), DeepSeek-R1-0528 (FP8) and
+the B200 gpt-oss-120b runs. The H200 gpt-oss-120b runs leave `dtype: auto`, which follows
+the checkpoint's BF16 dtype in
+[TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM/blob/93cb6518b6d6dbd6095748189e626db731f44545/tensorrt_llm/llmapi/llm_args.py#L2492).
+The three 2025-10-29 Llama sweeps carry an empty `image` tag in the API; the
+[workflow](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/.github/workflows/70b-tmpl.yml)
+at that commit names `nvcr.io/nvidia/tensorrt-llm/release:1.1.0rc2.post2`. Each row below
+is one producing run; the TPOT points count both precisions where a Llama run has both FP8
+and NVFP4 rows. Each selected raw measurement contributes one TTFT, one TPOT and one
+throughput corpus point, and each point's notes link to its `/api/v1/reproduce?id=` record.
+
+| Machine | Date | Model / formats | TP | Nominal ISL/OSL | TPOT points | Source run | Launcher at run commit |
+|---|---|---|---|---:|---|---:|---|---|
+| 8× B200 | 2025-10-29 | Llama-3.3-70B, FP8/NVFP4 weights, FP8 KV | 1, 2, 4, 8 | 1k/1k | 48 | [18924448230/attempts/2](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/18924448230/attempts/2) | [fp8](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/benchmarks/70b_fp8_b200_trt_slurm.sh), [fp4](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/benchmarks/70b_fp4_b200_trt_slurm.sh) |
+| 8× B200 | 2025-10-29 | Llama-3.3-70B, FP8/NVFP4 weights, FP8 KV | 1, 2, 4, 8 | 8k/1k | 48 | [18924487526/attempts/3](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/18924487526/attempts/3) | [fp8](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/benchmarks/70b_fp8_b200_trt_slurm.sh), [fp4](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/benchmarks/70b_fp4_b200_trt_slurm.sh) |
+| 8× B200 | 2025-10-29 | Llama-3.3-70B, FP8/NVFP4 weights, FP8 KV | 1, 2, 4, 8 | 1k/8k | 48 | [18924543242/attempts/2](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/18924543242/attempts/2) | [fp8](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/benchmarks/70b_fp8_b200_trt_slurm.sh), [fp4](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/benchmarks/70b_fp4_b200_trt_slurm.sh) |
+| 8× B200 | 2026-01-29 | DeepSeek-R1-0528, FP8 weights, FP8 KV | 8 | 1k/8k | 6 | [21484110885/attempts/1](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/21484110885/attempts/1) | [dsr1](https://github.com/SemiAnalysisAI/InferenceX/blob/ec7bafaae743babbb160a1c7ee9c2a82feaf3f5f/benchmarks/dsr1_fp8_b200_trt.sh) |
+| 8× B200 | 2026-02-05 | gpt-oss-120b, BF16/MXFP4 experts, FP8 KV | 1, 2, 4, 8 | 1k/8k | 11 | [21732268348/attempts/1](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/21732268348/attempts/1) | [gpt-oss](https://github.com/SemiAnalysisAI/InferenceX/blob/d7dbd045b23447f2fef1fb3fe44d392c33e32679/benchmarks/gptoss_fp4_b200_trt.sh) |
+| 8× B200 | 2026-05-18 | DeepSeek-R1-0528, FP8 weights, FP8 KV | 4, 8 | 1k/1k, 8k/1k | 14 | [26016874169/attempts/1](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/26016874169/attempts/1) | [dsr1](https://github.com/SemiAnalysisAI/InferenceX/blob/fff5373898769a8243fe7100689b41df802d9f40/benchmarks/single_node/dsr1_fp8_b200_trt.sh) |
+| 8× B200 | 2026-05-18 | gpt-oss-120b, BF16/MXFP4 experts, FP8 KV | 1, 2, 4, 8 | 1k/1k, 8k/1k | 29 | [26016885799/attempts/1](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/26016885799/attempts/1) | [gpt-oss](https://github.com/SemiAnalysisAI/InferenceX/blob/2baba8e27be8529b4453afc953f9859ec092c73d/benchmarks/single_node/gptoss_fp4_b200_trt.sh) |
+| 8× H200 | 2025-10-29 | Llama-3.3-70B, FP8 weights, FP8 KV | 1, 2, 4, 8 | 1k/1k | 24 | [18924448230/attempts/2](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/18924448230/attempts/2) | [70b](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/benchmarks/70b_fp8_h200_trt_slurm.sh) |
+| 8× H200 | 2025-10-29 | Llama-3.3-70B, FP8 weights, FP8 KV | 1, 2, 4, 8 | 8k/1k | 24 | [18924487526/attempts/3](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/18924487526/attempts/3) | [70b](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/benchmarks/70b_fp8_h200_trt_slurm.sh) |
+| 8× H200 | 2025-10-29 | Llama-3.3-70B, FP8 weights, FP8 KV | 1, 2, 4, 8 | 1k/8k | 24 | [18924543242/attempts/2](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/18924543242/attempts/2) | [70b](https://github.com/SemiAnalysisAI/InferenceX/blob/9596d23d74e9e1e4f4bcdb27572c87cafb746a02/benchmarks/70b_fp8_h200_trt_slurm.sh) |
+| 8× H200 | 2025-12-15 | gpt-oss-120b, BF16/MXFP4 experts, BF16 KV | 1 | 1k/8k | 5 | [20216754736/attempts/2](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/20216754736/attempts/2) | [gpt-oss](https://github.com/SemiAnalysisAI/InferenceX/blob/0291997555a6d6f7aa58dbf19f56077162aca21a/benchmarks/gptoss_fp4_h200_trt_slurm.sh) |
+| 8× H200 | 2026-05-18 | gpt-oss-120b, BF16/MXFP4 experts, BF16 KV | 1 | 1k/1k, 8k/1k | 10 | [26016892349/attempts/3](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/26016892349/attempts/3) | [gpt-oss](https://github.com/SemiAnalysisAI/InferenceX/blob/9ed26889abf1948b4ef74263d6033c9c36049cc7/benchmarks/single_node/gptoss_fp4_h200_trt.sh) |
+
+By machine and model: 8× B200 has 144 Llama-3.3-70B, 40 gpt-oss-120b and 20 DeepSeek-R1
+TPOT rows; 8× H200 has 72 Llama-3.3-70B and 15 gpt-oss-120b TPOT rows. Both machines fit
+at least two models over at least five independent runs, and both clear the held-out run
+and held-out model tests, so both calibrations ship. They are third-party single-node
+measurements; no chart interpolation or local GPU runs.
+
+## B200 and MI300X SGLang
+
+Regenerate the 2026-12-17 file before fitting: it has 3,819 points. The B200 and MI300X
+Qwen3.5 additions are 207 measurements (69 TPOT, 69 TTFT and 69 throughput) from eight public
+InferenceX runs. They pass the same selection as the other InferenceX rows: single-node,
+aggregated serving (`decode_ep == 1`, GPUs used = TP, no DP attention), no speculative decoding
+or MTP, single-turn, no offload and `decode_tp <= 8`. The other Qwen3.5 SGLang runs on these
+machines are excluded by that selection: MTP (`spec_method == "mtp"`), EP 4 (16 GPUs for TP 4),
+FP4 checkpoints and `agentic_traces` runs.
+
+Each row below is one Actions run. Every point keeps the run URL in `source.url`, the engine
+image in `engine_version`, its `tp`, the `/api/v1/reproduce?id=<row id>` link in `notes`, and
+the launch's `kv_cache_dtype` in `notes`. To audit a point, follow its reproduce URL and read
+`logs.engine.engine_args.args`.
+
+| Machine | Date | Checkpoint | Engine image | TP | Nominal ISL/OSL | TPOT rows | Example launch | `kv_cache_dtype` | Corpus `kv_format` | Run source |
+|---|---|---|---|---|---:|---:|---|---|---|---|
+| 8× B200 | 02-20 | Qwen3.5-397B-A17B BF16 | `lmsysorg/sglang:nightly-dev-20260216-d3bae71e` | 8 | 1k/8k | 5 | [95032](https://inferencex.semianalysis.com/api/v1/reproduce?id=95032) | `auto` | bf16 | [22212686855/attempts/1](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/22212686855/attempts/1) |
+| 8× B200 | 07-04 | Qwen3.5-397B-A17B BF16 | `lmsysorg/sglang:v0.5.14-cu130` | 8 | 1k/1k, 8k/1k | 10 | [432495](https://inferencex.semianalysis.com/api/v1/reproduce?id=432495) | `auto` | bf16 | [28719974515/attempts/1](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/28719974515/attempts/1) |
+| 8× B200 | 07-05 | Qwen3.5-397B-A17B-FP8 | `lmsysorg/sglang:v0.5.14-cu130` | 4, 8 | 1k/1k | 8 | [432700](https://inferencex.semianalysis.com/api/v1/reproduce?id=432700), [432690](https://inferencex.semianalysis.com/api/v1/reproduce?id=432690) | `fp8_e4m3` | fp8 | [28719983892/attempts/1](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/28719983892/attempts/1) |
+| 8× B200 | 09-18 | Qwen3.5-397B-A17B-FP8 | `lmsysorg/sglang:nightly-dev-cu13-20260918-20518d85` | 4, 8 | 8k/1k | 16 | [442513](https://inferencex.semianalysis.com/api/v1/reproduce?id=442513), [442518](https://inferencex.semianalysis.com/api/v1/reproduce?id=442518) | `fp8_e4m3` | fp8 | [35317697106/attempts/1](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/35317697106/attempts/1) |
+| 8× MI300X | 03-02 | Qwen3.5-397B-A17B BF16 | `lmsysorg/sglang:v0.5.9-rocm720-mi30x` | 8 | 1k/8k | 5 | [95491](https://inferencex.semianalysis.com/api/v1/reproduce?id=95491) | `auto` | bf16 | [22563547257/attempts/1](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/22563547257/attempts/1) |
+| 8× MI300X | 03-02 | Qwen3.5-397B-A17B-FP8 | `lmsysorg/sglang:v0.5.9-rocm720-mi30x` | 8 | 1k/8k | 5 | [95572](https://inferencex.semianalysis.com/api/v1/reproduce?id=95572) | `auto` | bf16 | [22589203044/attempts/1](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/22589203044/attempts/1) |
+| 8× MI300X | 05-17 | Qwen3.5-397B-A17B-FP8 | `lmsysorg/sglang:v0.5.12-rocm720-mi30x` | 8 | 1k/1k, 8k/1k | 10 | [410219](https://inferencex.semianalysis.com/api/v1/reproduce?id=410219) | `auto` | bf16 | [25984517560/attempts/4](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/25984517560/attempts/4) |
+| 8× MI300X | 05-18 | Qwen3.5-397B-A17B BF16 | `lmsysorg/sglang:v0.5.12-rocm720-mi30x` | 8 | 1k/1k, 8k/1k | 10 | [410909](https://inferencex.semianalysis.com/api/v1/reproduce?id=410909) | `auto` | bf16 | [26008642156/attempts/1](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/26008642156/attempts/1) |
+
+On B200 the two FP8 runs set `kv_cache_dtype=fp8_e4m3`, modelled as `weight_format=fp8` and
+`kv_format=fp8`. The BF16 runs leave `kv_cache_dtype=auto` and are modelled BF16. On MI300X all
+four runs leave `kv_cache_dtype=auto`; the FP8 checkpoints are modelled with `kv_format=bf16`,
+following the [MI325X/MI355X convention](#mi355x-sglang). Lengths follow the 0.9x nominal mean
+convention; the exact per-request draws are unknown.
+
+On the 2026-12-17 file, `python experiments/public_calibration/evaluate.py` fits and ships the
+B200 and MI300X SGLang calibrations without the InferenceMAX Qwen3.5-397B points: B200 41 TPOT
+points (sources 6; held-out-run 20.21%, held-out-model 21.45%, p90 61.15%) and MI300X 34 points
+(sources 6; held-out-run 27.62%, held-out-model 34.19%, p90 70.91%). The evaluation tables keep
+all points: B200 lists 80 TPOT points (10 sources; held-out-run 21.35%, held-out-model 23.76%,
+p90 49.03%) and 49 TTFT points, and MI300X lists 64 TPOT points (10 sources; held-out-run 26.02%,
+held-out-model 30.49%, p90 69.39%) and 39 TTFT points, scoring the excluded Qwen3.5 points under
+the shipped fit (B200 39 points, median |error| 32.86%, bias +32.86%; MI300X 30 points, 23.71%,
+bias -11.05%). A pooled B200 fit over all 80 predicts DeepSeek-V4-Pro at TP8, concurrency 1,
+29.7% below its published 9.84 ms (limit 20%), so it does not ship. MI325X and H200 are
+unchanged; the [MI355X update](#mi355x-sglang) adds 60 more points (75 TPOT points, held-out-run
+14.86%, held-out-model 9.33%). B200 keeps its TTFT prefill fit on the 29 fitted points
+(efficiency 0.12 [0.08, 0.17], 99 ms overhead; held-out run 44% vs 49% overhead alone, held-out
+model 49% vs 56%), and MI300X keeps prefill at the default on its 21 fitted points; their
+tables score all 49/39 TTFT points under that recipe (B200 held-out run 42% vs 41%, held-out
+model 43% vs 43%; MI300X 49% vs 51% and 52% vs 52%). The vLLM points and calibrations do not
+depend on these SGLang rows: `score.py ttft` reports 22.7% TTFT error (10.0% throughput error)
+and `score.py transfer` reports 14.5% held-out-model and 14.3% held-out-run error (same as upstream main f76211c).
+
+Table rule: all points stay in the rows and diagnostics (Points/sources/uncalibrated over all 80/64), the shipped B200/MI300X calibration fits use only non-Qwen points, In sample is the shipped-fit median over all points with the per-model Qwen3.5 residual line under the shipped fit, held-out run/model apply the same exclusion in every fold fit, and the calibration file and index describe only the fitted points.

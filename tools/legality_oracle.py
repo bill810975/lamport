@@ -70,6 +70,10 @@ RULES: dict[str, tuple[str, str]] = {
         "unit",
         "qwen_gdn_linear_attn.py floor-divides num_k_heads by tp (unchecked; refused by Lamport)",
     ),
+    "kda_heads": (
+        "unit",
+        "layers/mamba/gdn/kimi_gdn_linear_attn.py: assert num_heads % tp_size == 0",
+    ),
     "mamba_heads": (
         "unit",
         "layers/mamba/mamba_mixer2.py: num_heads % tp == 0",
@@ -77,6 +81,10 @@ RULES: dict[str, tuple[str, str]] = {
     "mamba_groups": (
         "unit",
         "mamba_mixer2.py: n_groups % tp == 0 or n_groups == 1",
+    ),
+    "o_groups": (
+        "unit",
+        "models/deepseek_v4/common/grouped_wo_a.py: divide(n_groups, tp_size)",
     ),
     "vocab": (
         "engine",
@@ -113,7 +121,7 @@ def _nemotron_moe(tc: dict[str, Any]) -> tuple[list[int], list[int], int, int]:
     return [], [shared] if shared else [], tc["moe_intermediate_size"], tc["n_routed_experts"]
 
 
-def _ffn_facts(tc: dict[str, Any]) -> tuple[list[int], list[int], int, int]:
+def _ffn_facts(tc: dict[str, Any]) -> tuple[list[int], list[int], int, int]:  # noqa: PLR0912
     """Dense MLPs, shared experts, MoE intermediate width, and routed expert count."""
     mt = tc["model_type"]
     dense: list[int] = []
@@ -121,7 +129,14 @@ def _ffn_facts(tc: dict[str, Any]) -> tuple[list[int], list[int], int, int]:
     moe_inter, experts = 0, 0
     if mt == "nemotron_h":
         return _nemotron_moe(tc)
-    if tc.get("n_routed_experts"):
+    if mt == "kimi_linear":
+        experts, moe_inter = tc["num_experts"], tc["moe_intermediate_size"]
+        if tc.get("first_k_dense_replace", 0) > 0:
+            dense = [tc["intermediate_size"]]
+        n_shared = tc.get("num_shared_experts") or 0
+        if n_shared:
+            shared = [moe_inter * n_shared]
+    elif tc.get("n_routed_experts"):
         experts, moe_inter = tc["n_routed_experts"], tc["moe_intermediate_size"]
         if tc.get("first_k_dense_replace", 0) > 0:
             dense = [tc["intermediate_size"]]
@@ -151,7 +166,8 @@ def facts(c: dict[str, Any]) -> dict[str, Any]:
     mt = tc["model_type"]
     f: dict[str, Any] = {"mt": mt, "layers": tc["num_hidden_layers"], "vocab": tc["vocab_size"]}
     f["q"] = tc["num_attention_heads"]
-    mla = "kv_lora_rank" in tc
+    f["o_groups"] = tc.get("o_groups", 0)
+    mla = "kv_lora_rank" in tc or mt == "deepseek_v4"
     kv = [tc.get("num_key_value_heads") or tc["num_attention_heads"]]
     if tc.get("num_global_key_value_heads"):
         kv.append(tc["num_global_key_value_heads"])
@@ -161,6 +177,10 @@ def facts(c: dict[str, Any]) -> dict[str, Any]:
     f["gdn"] = None
     if tc.get("linear_num_value_heads"):
         f["gdn"] = (tc["linear_num_key_heads"], tc["linear_num_value_heads"])
+    f["kda"] = None
+    if mt == "kimi_linear":
+        la = tc.get("linear_attn_config") or {}
+        f["kda"] = la["num_heads"]
     f["mamba"] = (tc["mamba_num_heads"], tc["n_groups"]) if mt == "nemotron_h" else None
     vc = c.get("vision_config")
     # vLLM TP-shards SigLIP (Gemma 3), the Qwen3 ViT (Qwen3.5) and Llama 4's ViT by default;
@@ -172,9 +192,17 @@ def facts(c: dict[str, Any]) -> dict[str, Any]:
     f["fp8"] = None
     if q.get("quant_method") == "fp8" and q.get("weight_block_size"):
         b = q["weight_block_size"][0]
-        v, qk = tc["v_head_dim"], tc["qk_nope_head_dim"] + tc["qk_rope_head_dim"]
-        rows = [f["q"] * v, *f["dense"]]  # row-parallel inputs: o_proj, dense and shared down_proj
-        cols = [f["q"] * qk, f["q"] * (v + tc["qk_nope_head_dim"])]  # q_b_proj, kv_b_proj
+        if mt == "deepseek_v4":
+            ol = tc["o_lora_rank"]
+            # DeepseekV4MLP pads the block-FP8 shared experts to whole blocks per TP rank
+            # (vllm/models/deepseek_v4/nvidia/model.py DeepseekV4MLP.__init__ and load_weights).
+            rows = [f["o_groups"] * ol]  # wo_b input
+            cols = [f["q"] * tc["head_dim"], f["o_groups"] * ol]  # wq_b and wo_a outputs
+        else:
+            v, nope = tc["v_head_dim"], tc["qk_nope_head_dim"]
+            qk = nope + tc["qk_rope_head_dim"]
+            rows = [f["q"] * v, *f["dense"]]  # row-parallel inputs: o_proj, dense and shared down
+            cols = [f["q"] * qk, f["q"] * (v + nope)]  # q_b_proj, kv_b_proj
         f["fp8"] = (b, rows + cols)
     return f
 
@@ -188,6 +216,8 @@ def _layer_refusals(f: dict[str, Any], tp: int, ep: bool) -> list[str]:
     r: list[str] = []
     if f["q"] % tp:
         r.append("q_heads")
+    if f["o_groups"] % tp:
+        r.append("o_groups")
     if any(not _kv_ok(k, tp) for k in f["kv"]):
         r.append("kv_heads")
     if any(d % tp for d in f["dense"]):
@@ -197,6 +227,8 @@ def _layer_refusals(f: dict[str, Any], tp: int, ep: bool) -> list[str]:
     if f["gdn"]:
         k, v = f["gdn"]
         r += ["gdn_v_heads"] * bool(v % tp) + ["gdn_k_heads"] * bool(k % tp)
+    if f.get("kda") is not None:
+        r += ["kda_heads"] * bool(f["kda"] % tp)
     if f["mamba"]:
         heads, groups = f["mamba"]
         r += ["mamba_heads"] * bool(heads % tp) + ["mamba_groups"] * bool(
@@ -260,8 +292,17 @@ SGLANG_RULES: dict[str, tuple[str, str]] = {
         "engine",
         "models/qwen3_next.py: num_k_heads // attn_tp_size (unchecked; refused by Lamport)",
     ),
+    "kda_heads": (
+        "engine",
+        "models/kimi_linear.py _get_kda_local_num_heads: num_heads % tp_size == 0",
+    ),
     "mamba_heads": ("engine", "layers/attention/mamba/mamba.py: num_heads % tp == 0"),
     "mamba_groups": ("engine", "mamba.py: n_groups % tp == 0 or n_groups == 1"),
+    "o_groups": (
+        "engine",
+        "models/deepseek_v4.py: n_local_groups = n_groups // attn_tp_size "
+        "(wo_a view needs whole groups)",
+    ),
     "vision_heads": ("engine", "layers/attention/vision.py VisionAttention: divide(heads, tp)"),
     "vision_mlp": ("engine", "siglip.py, mllama4.py, qwen3_vl.py, gemma4_vision.py: MLP % tp"),
     "fp8_block": (
@@ -278,7 +319,8 @@ def sglang_facts(c: dict[str, Any]) -> dict[str, Any]:
     f: dict[str, Any] = {"mt": mt, "arch": (c.get("architectures") or [""])[0]}
     f["layers"] = tc["num_hidden_layers"]
     f["q"] = tc["num_attention_heads"]
-    mla = "kv_lora_rank" in tc
+    f["o_groups"] = tc.get("o_groups", 0)
+    mla = "kv_lora_rank" in tc or mt == "deepseek_v4"
     kv = [tc.get("num_key_value_heads") or tc["num_attention_heads"]]
     if tc.get("num_global_key_value_heads"):
         kv.append(tc["num_global_key_value_heads"])
@@ -288,6 +330,10 @@ def sglang_facts(c: dict[str, Any]) -> dict[str, Any]:
     f["gdn"] = None
     if tc.get("linear_num_value_heads"):
         f["gdn"] = (tc["linear_num_key_heads"], tc["linear_num_value_heads"])
+    f["kda"] = None
+    if mt == "kimi_linear":
+        la = tc.get("linear_attn_config") or {}
+        f["kda"] = la["num_heads"]
     f["mamba"] = (tc["mamba_num_heads"], tc["n_groups"]) if mt == "nemotron_h" else None
     vc = c.get("vision_config")
     f["vision"] = None
@@ -297,13 +343,20 @@ def sglang_facts(c: dict[str, Any]) -> dict[str, Any]:
     f["fp8"] = None
     if q.get("quant_method") == "fp8" and q.get("weight_block_size"):
         bn, bk = q["weight_block_size"]
-        v, nope = tc["v_head_dim"], tc["qk_nope_head_dim"]
-        qk = nope + tc["qk_rope_head_dim"]
+        if mt == "deepseek_v4":
+            ol = tc["o_lora_rank"]
+            attn_rows = [f["o_groups"] * ol]  # wo_b input
+            attn_cols = [f["q"] * tc["head_dim"], f["o_groups"] * ol]  # wq_b and wo_a outputs
+        else:
+            v, nope = tc["v_head_dim"], tc["qk_nope_head_dim"]
+            qk = nope + tc["qk_rope_head_dim"]
+            attn_rows = [f["q"] * v]  # o_proj input
+            attn_cols = [f["q"] * qk, f["q"] * (v + nope)]  # q_b_proj, kv_b_proj
         f["fp8"] = {
             "bn": bn,
             "bk": bk,
-            "attn_rows": [f["q"] * v],  # o_proj input
-            "attn_cols": [f["q"] * qk, f["q"] * (v + nope)],  # q_b_proj, kv_b_proj
+            "attn_rows": attn_rows,
+            "attn_cols": attn_cols,
             "ffn": dense + shared,  # gate_up parts and down_proj inputs
         }
     return f
@@ -356,6 +409,7 @@ _FULL_TP_EXPERT_CAP = (
     "qwen3_5_moe_text",
     "deepseek_v3",
     "deepseek_v32",
+    "deepseek_v4",
     "kimi_k2",
     "glm4_moe",
     "glm4_moe_lite",
@@ -383,6 +437,8 @@ def _sglang_state_refusals(f: dict[str, Any], a: int) -> list[str]:
     if f["gdn"]:
         k, v = f["gdn"]
         r += ["gdn_v_heads"] * bool(v % a) + ["gdn_k_heads"] * bool(k % a)
+    if f.get("kda") is not None:
+        r += ["kda_heads"] * bool(f["kda"] % a)
     if f["mamba"]:
         heads, groups = f["mamba"]
         r += ["mamba_heads"] * bool(heads % a) + ["mamba_groups"] * bool(groups != 1 and groups % a)
@@ -397,6 +453,8 @@ def sglang_refusals(f: dict[str, Any], tp: int, dp: int, pp: int, ep: bool) -> l
     r: list[str] = []
     if f["q"] % a:
         r.append("q_heads")
+    if f["o_groups"] % a:
+        r.append("o_groups")
     if any(not _kv_ok(k, a) for k in f["kv"]):
         r.append("kv_heads")
     if any(d % g["full"] for d in f["dense"]) or any(s % g["shared"] for s in f["shared"]):

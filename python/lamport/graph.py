@@ -31,18 +31,20 @@ pools, the links between them, and what each pool may run.
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 import json
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from lamport import _core, disagg, machine, public, sizing
+from lamport import _core, disagg, machine, public, simulate, sizing
 
 # Rates within this relative band are equal when choosing between graphs (the LP's rate
 # carries the solver's rounding).
@@ -64,47 +66,28 @@ def solve(
     return None if out is None else json.loads(out)
 
 
-def pair_graph(hs: disagg.HeteroSizer, p: int, d: int) -> dict[str, Any] | None:
-    """``HeteroSizer``'s pairing as a graph: one prefill machine and one decode machine, prefill
-    instances of ``p`` devices and decode instances of ``d``, the KV crossing the link. Each
-    (``p``, ``d``) pair is its own graph, since the prefill rate depends on the decode size.
-    None if either pool has no layout that meets the targets."""
-    dec = hs.decode.decode_pool(d)
-    pre = hs.prefill.prefill_pool(p, d) if dec is not None else None
-    if dec is None or pre is None:
-        return None
-    return {
-        "pools": [
-            {"machines": 1, "devices_per_machine": hs.prefill.n},
-            {"machines": 1, "devices_per_machine": hs.decode.n},
-        ],
-        "units": 2,
-        "configs": [
-            {"unit": 0, "pool": 0, "devices": p, "rate": pre.rate},
-            {"unit": 1, "pool": 1, "devices": d, "rate": dec.rate},
-        ],
-        "edges": [{"from": 0, "to": 1, "bytes_per_request": hs.kv_bytes_per_request()}],
-        "links": [{"from_pool": 0, "to_pool": 1, "capacity_bytes_per_s": hs.link_capacity_for()}],
-    }
+def _at_load(hs: disagg.HeteroSizer, d: int, lay: disagg.Layout,
+             sizes: Sequence[int]) -> tuple[dict[str, Any], list[dict[str, Any]]]:  # fmt: skip
+    """A decode configuration of ``d`` devices at ``lay``'s load per decode instance and over
+    the link, and a prefill configuration per prefill size in ``sizes`` rated at it (#319);
+    the prefill configurations still need their ``to``."""
+    total = lay.requests_per_s
+    per = total / lay.instances["decode"]
+    load = (None if hs.link_capacity is None
+            else min(1.0, total * hs.kv_bytes_per_request() / hs.link_capacity))  # fmt: skip
+    dec = {"unit": 1, "pool": 1, "devices": d, "rate": per}
+    pre = []
+    for p in sizes:
+        r = hs.prefill_rate(p, d, per, total)
+        if r is not None and r > 0:
+            c: dict[str, Any] = {"unit": 0, "pool": 0, "devices": p, "rate": r}
+            if load is not None:
+                c["link_load"] = load
+            pre.append(c)
+    return dec, pre
 
 
-def hetero_graph(hs: disagg.HeteroSizer) -> dict[str, Any] | None:
-    """``HeteroSizer``'s pairing as one graph: a decode configuration per decode size, and a
-    prefill configuration per (prefill size, decode size) pair, pinned to that decode size's
-    configuration. None if no pair meets the targets."""
-    configs: list[dict[str, Any]] = []
-    decode: dict[int, int] = {}
-    for d in hs.decode.sizes():
-        if (dec := hs.decode.decode_pool(d)) is not None:
-            decode[d] = len(configs)
-            configs.append({"unit": 1, "pool": 1, "devices": d, "rate": dec.rate})
-    for p in hs.prefill.sizes():
-        for d, k in decode.items():
-            if (pre := hs.prefill.prefill_pool(p, d)) is not None:
-                configs.append({"unit": 0, "pool": 0, "devices": p, "rate": pre.rate,
-                                "to": [{"edge": 0, "config": k}]})  # fmt: skip
-    if not any(c["unit"] == 0 for c in configs):
-        return None
+def _two_pools(hs: disagg.HeteroSizer, configs: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "pools": [
             {"machines": 1, "devices_per_machine": hs.prefill.n},
@@ -117,13 +100,48 @@ def hetero_graph(hs: disagg.HeteroSizer) -> dict[str, Any] | None:
     }
 
 
+def pair_graph(hs: disagg.HeteroSizer, p: int, d: int) -> dict[str, Any] | None:
+    """``HeteroSizer``'s pairing as a graph: one prefill machine and one decode machine, prefill
+    instances of ``p`` devices and decode instances of ``d``, the KV crossing the link, both
+    rated at the pairing's loads (#319). None if the pair has no layout that meets the
+    targets."""
+    lay = hs.paired(p, d)
+    if lay is None or lay.requests_per_s <= 0:
+        return None
+    dec, pre = _at_load(hs, d, lay, [p])
+    if not pre:
+        return None
+    return _two_pools(hs, [{**pre[0], "to": [{"edge": 0, "config": 1}]}, dec])
+
+
+def hetero_graph(hs: disagg.HeteroSizer) -> dict[str, Any] | None:
+    """``HeteroSizer``'s pairing as one graph: per decode size, a decode configuration at the
+    load of its best pairing, and a prefill configuration per prefill size rated at that load
+    and pinned to it (#319). None if no pair meets the targets."""
+    configs: list[dict[str, Any]] = []
+    sizes = hs.prefill.sizes()
+    for d in hs.decode.sizes():
+        lays = [x for p in sizes if (x := hs.paired(p, d)) is not None and x.requests_per_s > 0]
+        if not lays:
+            continue
+        best = max(lays, key=lambda x: (x.requests_per_s, -x.devices_used))
+        dec, pre = _at_load(hs, d, best, sizes)
+        k = len(configs)
+        configs.append(dec)
+        configs += [{**c, "to": [{"edge": 0, "config": k}]} for c in pre]
+    if not any(c["unit"] == 0 for c in configs):
+        return None
+    return _two_pools(hs, configs)
+
+
 def best_pair(hs: disagg.HeteroSizer) -> dict[str, Any] | None:
     """The best paired layout by the outer solve, chosen as ``HeteroSizer.run`` chooses: the
     most requests/s, then the fewest devices in use, then the first pair in size order.
 
-    The solve takes whole machines; instances in use are the ones its rate needs, as
-    ``HeteroSizer.paired`` counts them. Returns ``{"prefill_devices", "decode_devices",
-    "requests_per_s", "instances", "devices_used", "link_bound"}``."""
+    The solve takes whole machines; instances in use are the ones its rate needs at each
+    configuration's load. Returns ``{"prefill_devices", "decode_devices", "requests_per_s",
+    "instances", "devices_used", "link_bound"}``; ``link_bound`` compares with the pools'
+    own rates, as ``HeteroSizer.paired`` does."""
     best: dict[str, Any] | None = None
     for p in hs.prefill.sizes():
         for d in hs.decode.sizes():
@@ -132,11 +150,13 @@ def best_pair(hs: disagg.HeteroSizer) -> dict[str, Any] | None:
             if g is None or sol is None or sol["requests_per_s"] <= 0:
                 continue
             rate = sol["requests_per_s"]
-            inst, pools_rate = {}, math.inf
+            inst = {}
             for role, c in zip(("prefill", "decode"), g["configs"], strict=True):
                 most = g["pools"][c["pool"]]["devices_per_machine"] // c["devices"]
                 inst[role] = min(most, math.ceil(rate / c["rate"] * (1 - 1e-12)))
-                pools_rate = min(pools_rate, most * c["rate"])
+            pre, dec = hs.prefill.prefill_pool(p, d), hs.decode.decode_pool(d)
+            assert pre is not None and dec is not None
+            pools_rate = min(hs.prefill.n // p * pre.rate, hs.decode.n // d * dec.rate)
             got = {
                 "prefill_devices": p,
                 "decode_devices": d,
@@ -180,6 +200,8 @@ class PoolSpec:
     calibration_note: str | None = None  # a public calibration's measured accuracy
     formats: Mapping[str, str] | None = None  # overrides of the command's formats
     limited: bool = True  # ``count`` is what can be had (a record's ``available``)
+    engines: tuple[str, ...] = ()  # engines its machines run (launch settings in records)
+    prefix_cache_tier: str | None = None  # a lower tier extending the prefix cache (#337)
 
 
 @dataclass(frozen=True)
@@ -221,10 +243,14 @@ def _number(v: Any, where: str) -> float:
     return float(v)
 
 
+ENGINES = ("vllm", "sglang")  # engines Lamport writes launch settings for
+
+
 def _pool_spec(i: int, raw: Any, base: Path) -> PoolSpec:
     where = f"pools[{i}]"
     raw = _fields(raw, where, ("id", "machine", "count"),
-                  ("serves", "prices", "calibration", "formats"))  # fmt: skip
+                  ("serves", "prices", "calibration", "formats", "engines",
+                   "prefix_cache_tier"))  # fmt: skip
     pid, count = raw["id"], raw["count"]
     if not isinstance(pid, str) or not pid:
         raise ValueError(f"{where}.id must be a name")
@@ -250,8 +276,16 @@ def _pool_spec(i: int, raw: Any, base: Path) -> PoolSpec:
         else:
             cal = os.path.normpath(base / str(cal))
     formats = _fields(raw.get("formats", {}), f"{where}.formats", (), tuple(_FORMATS))
+    engines = raw.get("engines", [])
+    if not (isinstance(engines, list) and set(engines) <= set(ENGINES)
+            and len(set(engines)) == len(engines)):  # fmt: skip
+        raise ValueError(f"{where}.engines must list some of {', '.join(ENGINES)}, each once")
+    tier = raw.get("prefix_cache_tier")
+    if tier is not None and (not isinstance(tier, str) or not tier):
+        raise ValueError(f"{where}.prefix_cache_tier must name a tier of the pool's machine")
     return PoolSpec(pid, path, count, tuple(k for k in KINDS if k in serves), prices, cal,
-                    note, {_FORMATS[k]: str(v) for k, v in formats.items()})  # fmt: skip
+                    note, {_FORMATS[k]: str(v) for k, v in formats.items()},
+                    engines=tuple(engines), prefix_cache_tier=tier)  # fmt: skip
 
 
 def _link_spec(i: int, raw: Any, ids: list[str]) -> LinkSpec:
@@ -306,6 +340,11 @@ class Option:
     detail: Any  # disagg.Pool, or disagg.Layout for a machine's own layout
     to: int | None = None  # prefill: the decode configuration it hands off to
     kv_bytes_per_request: float | None = None  # prefill: bytes per hand-off
+    link_load: float | None = None  # prefill: the most of a given link's capacity its rate allows
+
+
+# Re-solves at the machine counts a solution uses, at most (#319).
+REFINE = 8
 
 
 class GraphSizer:
@@ -316,21 +355,37 @@ class GraphSizer:
     configuration per (prefill size, decode configuration) reached over a link, pinned to it,
     with that sender's KV bytes. Colocated instances, and prefill and decode inside one machine
     (that machine's best such layout), serve whole requests. Within one pool, prefill and
-    decode on different machines need a link from the pool to itself."""
+    decode on different machines need a link from the pool to itself.
+
+    The link queues (#317, #319): a hand-off waits for the sending instance's lanes, the
+    receiving instance's lanes and a given link capacity, so a pair's rates depend on how many
+    instances share the load. Decode configurations therefore come per link at a load: for
+    each pair of pools and decode size, ``HeteroSizer.paired`` at given machine counts fixes
+    the load on each decode instance and over the link, and every prefill size is rated at
+    those (``HeteroSizer.prefill_rate``), its configuration holding the link to that load.
+    The first loads are at every machine of both pools; each solve then adds the loads at the
+    machine counts it used, and re-solves until it adds none (at most ``REFINE`` times). A pair
+    of pools whose solution uses every machine is exact on the first solve."""
 
     def __init__(self, path: str | Path, model: str | Path, workload: str | Path, *,
                  formats: dict[str, Any] | None = None, workers: int | None = None,
-                 **kwargs: Any) -> None:  # fmt: skip
+                 engines: tuple[str, ...] = (), **kwargs: Any) -> None:  # fmt: skip
         """``formats``: the command's; a pool's ``formats`` override them. ``workers``: plan
         searches run at once while sizing (default: the CPU count; 1 runs them in turn).
+        ``engines``: launch settings in records for every pool without its own ``engines``.
         ``kwargs`` are ``Sizer``'s (targets, chunk, budget, max_model_len, speculative)."""
         self.path = Path(path)
+        self.engines = tuple(engines)
         self.workers = workers or os.cpu_count() or 1
         self.pools, self.links = load(path)
         base = formats or {"weight_format": "bf16", "kv_format": "bf16"}
+        if "prefix_cache_tier" in kwargs:
+            raise ValueError("a deployment graph names its cache tiers per pool "
+                             "(prefix_cache_tier in the graph file)")  # fmt: skip
         self.sizers = {
             p.id: disagg.Sizer(model, p.machine, workload, calibration=p.calibration,
-                               formats={**base, **(p.formats or {})}, **kwargs)
+                               formats={**base, **(p.formats or {})},
+                               prefix_cache_tier=p.prefix_cache_tier, **kwargs)
             for p in self.pools
         }  # fmt: skip
         self._options: list[Option] | None = None
@@ -363,6 +418,7 @@ class GraphSizer:
                                hs.handoff)]  # fmt: skip
         self.sizers = {"prefill": hs.prefill_alone, "decode": hs.decode}
         self.workers = os.cpu_count() or 1
+        self.engines = ()
         self._options = None
         self.fixed_costs = None
         self.pairs = {("prefill", "decode"): hs}
@@ -383,21 +439,112 @@ class GraphSizer:
         self._options = None
 
     def options(self) -> list[Option]:
-        """Every configuration, in pool order: decode, colocated and in-machine layouts, then
-        prefill per link and decode configuration."""
+        """Every configuration: per pool its colocated and in-machine layouts, then per link
+        and load a decode configuration and the prefill configurations pinned to it. Seeding
+        only appends, so a solution's indices stay valid."""
         if self._options is not None:
             return self._options
         self._search()
-        out = [o for p in self.pools for o in self._own(p)]
-        decode = [k for k, o in enumerate(out) if o.kind == "decode"]
-        for (a, b), hs in self.pairs.items():
-            for k in (k for k in decode if out[k].pool == b):
-                for size in self.sizers[a].sizes():
-                    if (pre := hs.prefill.prefill_pool(size, out[k].devices)) is not None:
-                        out.append(Option("prefill", a, size, pre.rate, pre, k,
-                                          hs.kv_bytes_per_request()))  # fmt: skip
-        self._options = out
-        return out
+        self._options = [o for p in self.pools for o in self._own(p)]
+        self._loads: set[tuple[str, str, int, int, int]] = set()
+        self._decode_at: dict[tuple[str, int, float], int] = {}
+        self._totals: dict[tuple[str, str], list[float]] = {x: [] for x in self.pairs}
+        self._seed_every_machine()
+        return self._options
+
+    def _seed_every_machine(self) -> bool:
+        """Loads at every machine of both pools of each pair (half each for a pool paired with
+        itself), and at every machine of all the pools that hand off to the decode pool (a
+        decode configuration is shared by every link into its pool); True if any is new."""
+        counts = {p.id: p.count for p in self.pools}
+        new = False
+        for a, b in self.pairs:
+            m = (counts[a], counts[b]) if a != b else (max(1, counts[a] // 2),) * 2
+            new |= self._seed(a, b, m)
+            into = sum(counts[x] for x, y in self.pairs if y == b and x != b)
+            if a != b and into > m[0]:
+                new |= self._seed(a, b, (into, m[1]))
+        return new
+
+    def _seed(self, a: str, b: str, machines: tuple[int, int],
+              sizes: Sequence[int] | None = None) -> bool:  # fmt: skip
+        """Loads for pair ``(a, b)`` at ``machines`` (prefill, decode copies): per decode size
+        (``sizes``, default every one), the best paired layout there gives a load per decode
+        instance, for a decode configuration on ``b`` capped at it (shared by every link into
+        ``b``), and, if the link has a given capacity, a load on it. True if any configuration
+        is new."""
+        hs, sa, sb = self.pairs[(a, b)], self.sizers[a], self.sizers[b]
+        new = False
+        for d in sizes if sizes is not None else sb.sizes():
+            if (a, b, *machines, d) in self._loads:
+                continue
+            self._loads.add((a, b, *machines, d))
+            best: disagg.Layout | None = None
+            for p in sa.sizes():
+                lay = hs.paired(p, d, machines)
+                if lay is not None and (best is None or (lay.requests_per_s, -lay.devices_used)
+                                        > (best.requests_per_s, -best.devices_used)):  # fmt: skip
+                    best = lay
+            if best is None or best.requests_per_s <= 0:
+                continue
+            total = best.requests_per_s
+            per = total / best.instances["decode"]
+            if hs.link_capacity is not None and total not in self._totals[(a, b)]:
+                self._totals[(a, b)].append(total)
+                new = True
+                for k in [k for (q, _, _), k in self._decode_at.items() if q == b]:
+                    self._prefill_to(a, b, k, total)
+            if (b, d, per) not in self._decode_at:
+                dec = sb.decode_pool(d)
+                assert dec is not None  # paired found a layout with it
+                opts = self.options()
+                k = len(opts)
+                self._decode_at[(b, d, per)] = k
+                opts.append(Option("decode", b, d, per, dec))
+                new = True
+                for x, y in self.pairs:
+                    if y == b:
+                        totals: list[float | None] = [*self._totals[(x, y)]] or [None]
+                        for t in totals:
+                            self._prefill_to(x, y, k, t)
+        return new
+
+    def _prefill_to(self, a: str, b: str, k: int, total: float | None) -> None:
+        """Pair ``(a, b)``'s prefill configurations pinned to decode configuration ``k``, each
+        size rated at ``k``'s load and ``total`` over the link (None: no given capacity)."""
+        opts, hs = self.options(), self.pairs[(a, b)]
+        t, bytes_ = opts[k], hs.kv_bytes_per_request()
+        # Without a given capacity the link has no shared queue: any total rates alike.
+        over = total if total is not None else t.rate
+        load = None if total is None else min(1.0, total * bytes_ / (hs.link_capacity or 1.0))
+        for p in self.sizers[a].sizes():
+            r = hs.prefill_rate(p, t.devices, t.rate, over)
+            pre = hs.prefill.prefill_pool(p, t.devices)
+            if r is not None and r > 0 and pre is not None:
+                opts.append(Option("prefill", a, p, r, pre, k, bytes_, link_load=load))
+
+    def _refine(self, sol: dict[str, Any]) -> bool:
+        """Add the loads at the machine counts ``sol`` runs: per decode pool and size, its
+        decode machines and the prefill machines handing off to them, seeded over each link
+        into it. True if any configuration is new."""
+        opts = self.options()
+        used: dict[tuple[str, int], list[int]] = {}
+        senders: dict[tuple[str, int], set[str]] = {}
+        for ch in sol["chosen"]:
+            o = opts[ch["config"]]
+            t = opts[o.to] if o.kind == "prefill" and o.to is not None else o
+            if t.kind != "decode":
+                continue
+            got = used.setdefault((t.pool, t.devices), [0, 0])
+            got[0 if o.kind == "prefill" else 1] += ch["machines"]
+            if o.kind == "prefill":
+                senders.setdefault((t.pool, t.devices), set()).add(o.pool)
+        new = False
+        for (b, d), (m_a, m_b) in sorted(used.items()):
+            for a in sorted(senders.get((b, d), ())):
+                if m_a > 0 and m_b > 0:
+                    new |= self._seed(a, b, (m_a, m_b), sizes=[d])
+        return new
 
     def _search(self) -> None:
         """Run every plan search the configurations need, ``workers`` at a time, into each
@@ -421,12 +568,9 @@ class GraphSizer:
                 fut.result()
 
     def _own(self, p: PoolSpec) -> list[Option]:
-        """A pool's configurations that need no link: decode, colocated, and its machine's best
-        in-machine layout."""
+        """A pool's configurations that need no link: colocated, and its machine's best
+        in-machine layout. (Decode configurations come per link, ``_seed``.)"""
         s, out = self.sizers[p.id], []
-        for d in s.sizes() if "decode" in p.serves else []:
-            if (dec := s.decode_pool(d)) is not None:
-                out.append(Option("decode", p.id, d, dec.rate, dec))
         for d in s.sizes() if "colocated" in p.serves else []:
             if (lay := s.colocated(d)) is not None:
                 out.append(Option("colocated", p.id, d, lay.pools["colocated"].rate, lay))
@@ -451,6 +595,8 @@ class GraphSizer:
                 c["colocated"] = [1]
             if o.to is not None:
                 c["to"] = [{"edge": 0, "config": o.to, "bytes_per_request": o.kv_bytes_per_request}]
+            if o.link_load is not None:
+                c["link_load"] = o.link_load
             configs.append(c)
         links = []
         for x in self.links:
@@ -531,15 +677,52 @@ class GraphSizer:
             out["currency"] = currency
         return out
 
-    def _solve(self, target: float | None, exact: bool) -> tuple[dict[str, Any],
-                                                                 dict[str, float] | None,
-                                                                 str | None] | None:  # fmt: skip
-        """The outer solve's raw solution, with the costs and currency it was priced at."""
+    def _solve(self, target: float | None, exact: bool,
+               drop: Callable[[Option], bool] | None = None,
+               ) -> tuple[dict[str, Any], dict[str, float] | None, str | None] | None:  # fmt: skip
+        """The outer solve's raw solution, with the costs and currency it was priced at.
+        ``drop``: configurations to leave out (and the prefill configurations handing off to
+        them); the solution still indexes every configuration."""
         costs, currency = self.costs() if target is not None else (None, None)
         limit = 1 << 30 if exact else None
-        sol = solve(self.graph(costs), target_requests_per_s=target, exact_pools=limit,
-                    exact_targets=limit)  # fmt: skip
+        self.options()
+        self._seed_every_machine()  # the pools' counts may have changed since the last solve
+        for _ in range(REFINE):
+            sol = self._solve_once(costs, target, limit, drop)
+            if sol is None or not self._refine(sol):
+                break
         return None if sol is None else (sol, costs, currency)
+
+    def _solve_once(self, costs: Mapping[str, float] | None, target: float | None,
+                    limit: int | None, drop: Callable[[Option], bool] | None,
+                    ) -> dict[str, Any] | None:  # fmt: skip
+        """One outer solve over the current configurations, without ``drop``'s (#322); the
+        solution indexes every configuration."""
+        g = self.graph(costs)
+        keep = self._kept(drop) if drop is not None else None
+        if keep is not None:
+            new = {k: i for i, k in enumerate(keep)}
+            configs = []
+            for k in keep:
+                c = dict(g["configs"][k])
+                if "to" in c:
+                    c["to"] = [{**t, "config": new[t["config"]]} for t in c["to"]]
+                configs.append(c)
+            g = {**g, "configs": configs}
+        sol = solve(g, target_requests_per_s=target, exact_pools=limit,
+                    exact_targets=limit)  # fmt: skip
+        if sol is not None and keep is not None:
+            sol["chosen"] = [{**c, "config": keep[c["config"]]} for c in sol["chosen"]]
+            if sol["targets_limited_to"] is not None:
+                sol["targets_limited_to"] = [keep[k] for k in sol["targets_limited_to"]]
+        return sol
+
+    def _kept(self, drop: Callable[[Option], bool]) -> list[int]:
+        """Configurations left after ``drop``, with any prefill handing off to a dropped one."""
+        opts = self.options()
+        out = {k for k, o in enumerate(opts) if not drop(o)}
+        out = {k for k in out if opts[k].to is None or opts[k].to in out}
+        return sorted(out)
 
     def deployment(self, target_requests_per_s: float | None = None, *,
                    exact: bool = False) -> dict[str, Any] | None:  # fmt: skip
@@ -548,12 +731,126 @@ class GraphSizer:
         configuration chosen (two for prefill and decode inside one machine), each filling
         whole machines in configuration order, and a KV link from each prefill role to the
         decode role it hands off to. Links over one graph link share it as a ``fabric``.
-        Plan only: no launch settings. None if no deployment serves the target."""
+        Roles on pools with engines (``engines_for``) carry launch settings, one launch per
+        machine (#321); other roles are plan-only. None if no deployment serves the target."""
         got = self._solve(target_requests_per_s, exact)
         if got is None:
             return None
         sol, costs, currency = got
         return _Record(self, costs, currency).build(sol)
+
+    def engines_for(self, pool: str) -> tuple[str, ...]:
+        """Engines a pool's machines run: its own, else the command's."""
+        spec = next(p for p in self.pools if p.id == pool)
+        return spec.engines or self.engines
+
+    def raw(self, target_requests_per_s: float | None = None, *, exact: bool = False,
+            drop: Callable[[Option], bool] | None = None) -> dict[str, Any] | None:  # fmt: skip
+        """The outer solve's raw solution (``instances``' input), or None. ``drop``:
+        configurations to leave out, as in a re-solve without a link (#322)."""
+        got = self._solve(target_requests_per_s, exact, drop)
+        return None if got is None else got[0]
+
+    def hand_off(self, o: Option) -> tuple[str, str] | None:
+        """The pools a prefill configuration's KV crosses between, or None (no link)."""
+        return None if o.to is None else (o.pool, self.options()[o.to].pool)
+
+    def instances(self, sol: dict[str, Any]) -> list[simulate.Instance]:
+        """A raw solution's simulator instances (decision 0018, step 7): every instance it
+        runs, each on its own pool's cost model. A prefill instance hands its KV to its
+        configuration's decode instances over a queued link (its pool pair's per-device
+        rate at each end, and the graph link's ``bytes_per_s`` as a fabric shared by every
+        prefill configuration crossing it that way); prefill and decode inside one machine
+        hand off within that machine, by delay, as ``pd --simulate`` does. Routing picks the
+        instance that would drain its outstanding work soonest at its rated speed."""
+        opts = self.options()
+        if not hasattr(self, "_steps"):
+            self._steps: dict[str, simulate.StepTime] = {}
+        for p in self.pools:
+            self._steps.setdefault(p.id, simulate.cached(self.sizers[p.id].cm.step_time))
+        fabrics: dict[tuple[str, str], simulate.Fabric] = {}
+        for x in self.links:
+            if x.bytes_per_s is not None:
+                for way in dict.fromkeys([x.between, x.between[::-1]]):
+                    fabrics[way] = simulate.Fabric(x.bytes_per_s)
+        decode: dict[int, list[simulate.Instance]] = {}
+        out: list[simulate.Instance] = []
+        for ch in sol["chosen"]:  # configuration order: decode targets before prefill
+            k, o = ch["config"], opts[ch["config"]]
+            s, step = self.sizers[o.pool], self._steps[o.pool]
+            pm, om = s.len.prompt_mean, s.len.output_mean
+            if o.kind == "decode":
+                assert o.detail.batch is not None
+                plan = json.dumps(_plan(s.decode_plan(o.devices, o.detail.batch)))
+                decode[k] = [simulate.Instance("decode", plan, o.detail.batch, 0, step_time=step,
+                                               devices=o.devices, speed=o.rate * om)
+                             for _ in range(ch["instances"])]  # fmt: skip
+                out += decode[k]
+            elif o.kind == "colocated":
+                pl = o.detail.pools["colocated"]
+                assert pl.batch is not None
+                plan = json.dumps(_plan(s.decode_plan(pl.devices, pl.batch)))
+                key = ("colocated", pl.devices, pl.batch)
+                fn, rs = s.prefix_fn(key, o.rate), s.restore_fn(key, o.rate)
+                out += [simulate.Instance("colocated", plan, pl.batch, s.budget, step_time=step,
+                                          devices=o.devices, speed=o.rate * (pm + om), prefix=fn,
+                                          restore=rs)
+                        for _ in range(ch["instances"])]  # fmt: skip
+            elif o.kind == "disaggregated":
+                out += self._in_machine(o, ch["machines"], step)
+            else:
+                assert o.to is not None
+                t = opts[o.to]
+                out += [simulate.Instance("prefill", json.dumps(_plan(s.prefill_plan(o.devices))),
+                                          1, s.chunk, step_time=step, devices=o.devices,
+                                          link=self._sim_link(o, t, fabrics.get((o.pool, t.pool))),
+                                          targets=decode[o.to], speed=o.rate * pm,
+                                          prefix=s.prefix_fn(("prefill", o.devices, 0), o.rate),
+                                          restore=s.restore_fn(("prefill", o.devices, 0), o.rate))
+                        for _ in range(ch["instances"])]  # fmt: skip
+        return out
+
+    def _in_machine(self, o: Option, machines: int,
+                    step: simulate.StepTime) -> list[simulate.Instance]:  # fmt: skip
+        """Each machine's own prefill and decode instances; prefill hands off within it."""
+        s, lay = self.sizers[o.pool], o.detail
+        pre, dec = lay.pools["prefill"], lay.pools["decode"]
+        assert dec.batch is not None
+        pp = json.dumps(_plan(s.prefill_plan(pre.devices)))
+        dp = json.dumps(_plan(s.decode_plan(dec.devices, dec.batch)))
+        out: list[simulate.Instance] = []
+        per = lay.requests_per_s / lay.instances["prefill"]  # requests/s per prefill instance
+        for _ in range(machines):
+            ds = [simulate.Instance("decode", dp, dec.batch, 0, step_time=step,
+                                    devices=dec.devices, speed=dec.rate * s.len.output_mean)
+                  for _ in range(lay.instances["decode"])]  # fmt: skip
+            out += [simulate.Instance("prefill", pp, 1, s.chunk, step_time=step,
+                                      devices=pre.devices, targets=ds,
+                                      transfer_s=functools.partial(s.transfer_s, p=pre.devices,
+                                                                   d=dec.devices),
+                                      speed=pre.rate * s.len.prompt_mean,
+                                      prefix=s.prefix_fn(("prefill", pre.devices, 0), per),
+                                      restore=s.restore_fn(("prefill", pre.devices, 0), per))
+                    for _ in range(lay.instances["prefill"])]  # fmt: skip
+            out += ds
+        return out
+
+    def _sim_link(self, o: Option, t: Option, fabric: simulate.Fabric | None) -> simulate.Link:
+        """Prefill configuration ``o``'s queued link to decode configuration ``t``."""
+        hs = self.pairs[(o.pool, t.pool)]
+        s = hs.prefill
+        plan = _plan(s.prefill_plan(o.devices))
+        pre_s: dict[int, float] = {}
+
+        def wire(prompt: int) -> simulate.Wire:
+            if not s.handoff.layerwise:
+                return s.wire(prompt, o.devices, t.devices)
+            key = -(-prompt // 128) * 128
+            if key not in pre_s:
+                pre_s[key] = disagg.prefill_time(s.cm, plan, key, s.chunk, images=s.images)[0]
+            return s.wire(prompt, o.devices, t.devices, pre_s[key])
+
+        return simulate.Link(s._link_bytes_per_s(), wire, fabric)
 
     def read(self, sol: dict[str, Any]) -> dict[str, Any]:
         """A solution in the graph file's terms: per pool, its machines in use and what runs on
@@ -594,7 +891,7 @@ class GraphSizer:
                 got, cap = carried.get((a, b), 0.0), self.capacity(x, sol["chosen"], (a, b))
                 links.append({"from": a, "to": b, "bytes_per_s": got,
                               "capacity_bytes_per_s": cap,
-                              "full": got >= cap * (1 - 1e-6)})  # fmt: skip
+                              "full": got > 0 and got >= cap * (1 - 1e-6)})  # fmt: skip
         pools = [{"id": p.id, "machine": str(p.machine), "machines_used": used[p.id],
                   "machines": p.count, "full": used[p.id] >= p.count,
                   "calibrated": p.calibration is not None}
@@ -611,6 +908,11 @@ class GraphSizer:
             "targets_limited_to": None if sol["targets_limited_to"] is None
             else [_label(opts[k]) for k in sol["targets_limited_to"]],
         }  # fmt: skip
+
+
+def _plan(got: tuple[dict[str, Any], dict[str, Any]] | None) -> dict[str, Any]:
+    assert got is not None
+    return got[1]
 
 
 def _plural(n: int, word: str) -> str:
@@ -657,6 +959,39 @@ def _solution_lines(sol: dict[str, Any], currency: str | None = None) -> list[st
     return lines
 
 
+def simulate_solution(gs: GraphSizer, sol: dict[str, Any], *, requests: int = 1500, seed: int = 0,
+                      iterations: int = 7) -> dict[str, Any]:  # fmt: skip
+    """Check a raw solution by simulation, as ``pd --simulate`` checks one machine's layout
+    (#321): every instance it runs, each on its own pool's cost model, prefill handing off over
+    the queued links (``GraphSizer.instances``). Its metrics at the solve's rate, and the
+    highest simulated rate (bisection up to twice that) at which mean TTFT and mean TPOT meet
+    the targets and the queue stays stable."""
+    s = next(iter(gs.sizers.values()))
+    step = simulate.cached(s.cm.step_time)
+
+    def run(rate: float) -> simulate.SimResult:
+        reqs = simulate.arrivals(str(s.workload), rate, requests, seed=seed,
+                                 max_model_len=s.max_model_len, images=s.images)  # fmt: skip
+        return simulate.simulate(step, gs.instances(sol), reqs, ttft_target_s=s.ttft,
+                                 tpot_target_s=s.tpot)  # fmt: skip
+
+    def ok(r: simulate.SimResult) -> bool:
+        # A rejected request (too long for an instance's KV) is an infinite TTFT: the mean fails.
+        return r.stable and not r.rejected and r.ttft["mean"] <= s.ttft and (
+            s.tpot is None or r.tpot["mean"] <= s.tpot)  # fmt: skip
+
+    analytic = sol["requests_per_s"]
+    at = run(analytic)
+    lo, hi = 0.0, 2.0 * analytic
+    for _ in range(iterations):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if ok(run(mid)) else (lo, mid)
+    return {"analytic_requests_per_s": analytic, "simulated_requests_per_s": lo,
+            "ratio": lo / analytic if analytic > 0 else None,
+            "at_analytic_rate": asdict(at), "requests": requests, "seed": seed,
+            "links": "queued: per-device lanes, the graph link as a fabric"}  # fmt: skip
+
+
 def report(r: dict[str, Any]) -> str:
     """Plain-text summary of ``pd --deployment-graph``."""
     out = [f"deployment graph {r['graph']}: {len(r['pools'])} pools, {len(r['links'])} links"]
@@ -675,6 +1010,13 @@ def report(r: dict[str, Any]) -> str:
         else:
             first, *rest = _solution_lines(sol, r.get("currency"))
             out += [f"cheapest at {row['requests_per_s']:g} req/s: {first}", *rest]
+    if (sim := r.get("simulation")) is not None:
+        at = sim["at_analytic_rate"]
+        out.append(f"simulated ({sim['requests']} requests, KV links queued): "
+                   f"{sim['simulated_requests_per_s']:.2f} req/s meets the mean targets "
+                   f"({sim['ratio']:.2f}x the solve's {sim['analytic_requests_per_s']:.2f}); at "
+                   f"the solve's rate mean TTFT {at['ttft']['mean'] * 1e3:.0f} ms, mean TPOT "
+                   f"{at['tpot']['mean'] * 1e3:.1f} ms")  # fmt: skip
     return "\n".join(out)
 
 
@@ -713,6 +1055,7 @@ def run(gs: GraphSizer, rates: list[float] | None = None, *, exact: bool = False
             "queueing": "M/G/1 per prefill instance",
             "machines": "not shared between configurations",
             "same_pool_handoff": "needs a link from the pool to itself",
+            **s.prefix_assumptions(),
         },
         "highest": gs.solve(exact=exact),
     }
@@ -743,8 +1086,14 @@ class _Record:
         self.chosen: list[dict[str, Any]] = []  # the solution's configurations in use
 
     def _role(self, name: str, kind: str, pool: str, pl: disagg.Pool, *, instances: int,
-              machine: int, per_machine: int, first: int) -> None:  # fmt: skip
+              machine: int, per_machine: int, first: int, machines: int = 1) -> None:  # fmt: skip
+        """A role on ``machines`` machines from ``machine``. With engines (#321), each machine
+        runs one launch of ``per_machine`` instances, so a role on several machines fills
+        them: more instances than the solve needs, never fewer."""
         s = self.gs.sizers[pool]
+        engines = self.gs.engines_for(pool)
+        if engines and machines > 1:
+            instances = machines * per_machine
         if kind == "prefill":
             ir = disagg._ir(s.prefill_plan(pl.devices))
         else:
@@ -760,6 +1109,19 @@ class _Record:
             role["batch"] = pl.batch
         if kind in ("prefill", "colocated"):
             role["prefill_tokens_per_s"] = s.prefill_tokens_per_s(pl.devices)
+        if engines:
+            if kind == "prefill":
+                state = s.chunk_state()
+            else:
+                assert pl.batch is not None
+                state = s.batch_state(pl.batch)
+            opts: dict[str, Any] = {"instances": per_machine if machines > 1 else instances,
+                                    "first_device": first}  # fmt: skip
+            if kind != "colocated":
+                opts.update(role=kind, port=disagg.PORTS[kind])
+            if kind == "prefill":
+                opts["prefill_chunk"] = s.chunk
+            role["launch"] = s._launch(state, pl.devices, opts, engines=engines)
         self.roles.append(role)
 
     def _add(self, k: int, ch: dict[str, Any]) -> None:
@@ -774,21 +1136,25 @@ class _Record:
             a, b = f"prefill-{o.pool}-in-machine", f"decode-{o.pool}-in-machine"
             k_m = ch["machines"]
             self._role(a, "prefill", o.pool, pre, instances=n_p * k_m, machine=first,
-                       per_machine=n_p, first=0)  # fmt: skip
+                       per_machine=n_p, first=0, machines=k_m)  # fmt: skip
             self._role(b, "decode", o.pool, dec, instances=n_d * k_m, machine=first,
-                       per_machine=n_d, first=n_p * pre.devices)  # fmt: skip
+                       per_machine=n_d, first=n_p * pre.devices, machines=k_m)  # fmt: skip
             self.links.append({"id": f"kv-{a}", "from": a, "to": b, "carries": "kv",
                                "bytes_per_s": s._link_bytes_per_s(), "latency_s": 0.0,
                                "source": "machine_topology"})  # fmt: skip
             return
         pl = o.detail.pools["colocated"] if o.kind == "colocated" else o.detail
+        if o.kind in ("prefill", "decode"):  # its rate with the link's queue (#319)
+            pl = dataclasses.replace(pl, rate=o.rate)
         name = f"{o.kind}-{o.pool}-{o.devices}"
         if o.to is not None:
             t = self.opts[o.to]
             name += f"-to-{t.pool}-{t.devices}"
+        if name in self.names.values():  # one size at two loads (#319)
+            name += f"-{k}"
         self.names[k] = name
         self._role(name, o.kind, o.pool, pl, instances=ch["instances"], machine=first,
-                   per_machine=n // o.devices, first=0)  # fmt: skip
+                   per_machine=n // o.devices, first=0, machines=ch["machines"])  # fmt: skip
         if o.to is not None:
             self._link(name, o, self.opts[o.to])
 

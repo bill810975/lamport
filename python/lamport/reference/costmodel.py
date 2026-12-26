@@ -25,6 +25,8 @@ from lamport.reference.layers import (
     Layer,
     ModelLayers,
     Tensor,
+    _index_read_tokens,
+    index_prefill_queries,
     kv_read_bytes,
     prefill_pairs,
     read_tokens,
@@ -547,7 +549,7 @@ class CostModel:
         wb = fmt_bytes(plan.weight_format)
         out: dict[str, dict[str, float]] = {}
         for t in layer.tensors:
-            if t.shard == "expert":
+            if t.shard == "expert" or t.cls == "hash_table":
                 continue
             b = t.params * t.count * shard_factor(t, layer, plan.tp) * wb
             for tier, f in self._fractions(plan, t.cls, layer.index).items():
@@ -819,7 +821,7 @@ class CostModel:
         mm_params = sum(
             t.params * shard_factor(t, layer, plan.tp)
             for t in layer.tensors
-            if t.shard != "expert" and t.cls != "norm"
+            if t.shard != "expert" and t.cls not in ("norm", "hash_table")
         )
         expert_flops = 0.0
         if layer.moe is not None:
@@ -836,14 +838,15 @@ class CostModel:
                 )
         n_decode = len(ctx) * (1 + state.spec_k)
         prefill = state.prefill_tokens if t_dev > n_decode else 0
+        index_q = _index_read_tokens(layer, ctx)
         attn = (
             read_tokens(layer, ctx) * layer.attn_flops_decode
-            + float(np.sum(ctx)) * layer.index_flops
+            + float(np.sum(index_q)) * layer.index_flops
         ) * (1 + state.spec_k)
         if prefill:
             n, c0 = prefill, state.prefill_context
             attn += prefill_pairs(layer, n, c0) * layer.attn_flops_prefill
-            attn += (n * c0 + n * n / 2.0) * layer.index_flops
+            attn += index_prefill_queries(layer, n, c0) * layer.index_flops
         attn += (n_decode + prefill) * layer.state_flops
         attn /= plan.tp
         dense_gemm = 2.0 * t_dev * (mm_params + self.lora_elements(layer, plan))

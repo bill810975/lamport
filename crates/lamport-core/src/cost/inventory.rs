@@ -2,7 +2,7 @@
 //!
 //! Must match `python/lamport/reference/layers.py` exactly; the golden vectors check it.
 
-use crate::model::{Attention, Ffn, LayerRole, ModelSpec, TensorClass};
+use crate::model::{Attention, CompressedCache, Ffn, LayerRole, ModelSpec, TensorClass};
 
 /// How a tensor splits across a tensor-parallel group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -88,7 +88,14 @@ fn tp_units(a: &Attention, f: &Ffn, out: &mut Vec<TpUnit>) {
             add("query heads", heads, false, false);
             add("KV heads", kv_heads, true, false);
         }
-        Attention::Mla { heads, .. } => add("query heads", heads, false, false),
+        Attention::Mla {
+            heads, out_lora, ..
+        } => {
+            add("query heads", heads, false, false);
+            if let Some(ol) = out_lora {
+                add("output groups", ol.groups, false, false);
+            }
+        }
         Attention::GatedDeltaNet {
             key_heads,
             value_heads,
@@ -96,6 +103,10 @@ fn tp_units(a: &Attention, f: &Ffn, out: &mut Vec<TpUnit>) {
         } => {
             add("linear-attention key heads", key_heads, false, false);
             add("linear-attention value heads", value_heads, false, false);
+        }
+        Attention::KimiDeltaNet { heads, .. } => {
+            add("linear-attention key heads", heads, false, false);
+            add("linear-attention value heads", heads, false, false);
         }
         Attention::Mamba2 { heads, groups, .. } => {
             // vLLM MambaMixer2: num_heads % tp == 0; n_groups % tp == 0 unless n_groups == 1
@@ -152,6 +163,11 @@ pub struct Layer {
     pub index_kv: u64,
     /// Indexer scoring FLOPs per query token per cached token.
     pub index_flops: u64,
+    /// DeepSeek-V4 compressed cache (CSA / HCA): one entry per `ratio` tokens, above the window.
+    /// `None` = the layer's KV is kept per token (`kv_elements_per_token` elements each).
+    pub compressed: Option<CompressedCache>,
+    /// KV elements one compressed entry holds (`index_width + width`: indexer key + KV entry).
+    pub compressed_entry: u64,
     /// Recurrent SSM state per request, elements (Gated DeltaNet); costed in the plan's state
     /// format, read and written every step whatever the context.
     pub ssm_state: u64,
@@ -202,7 +218,10 @@ fn lora_target_names(spec: &ModelSpec, mlp: bool) -> Vec<&'static str> {
                 }
                 add(&["kv_a_proj_with_mqa", "kv_b_proj", "o_proj"]);
             }
-            Attention::GatedDeltaNet { .. } | Attention::Mamba2 { .. } | Attention::None => {}
+            Attention::GatedDeltaNet { .. }
+            | Attention::KimiDeltaNet { .. }
+            | Attention::Mamba2 { .. }
+            | Attention::None => {}
         }
         if mlp && let Ffn::Dense { gated, .. } = g.ffn {
             if gated {
@@ -240,22 +259,36 @@ fn lora_dims(a: &Attention, ffn: &Ffn, h: u64, mlp: bool) -> LoraDims {
             qk_nope_head_dim,
             qk_rope_head_dim,
             v_head_dim,
+            out_lora,
             ..
         } => {
             let nh = u64::from(heads);
             let (kvl, rope) = (u64::from(kv_lora_rank), u64::from(qk_rope_head_dim));
             let qk = nh * (u64::from(qk_nope_head_dim) + rope);
-            // q_a replicated and q_b reading its rank whole, or one q_proj reading h whole;
-            // either way the query heads' output splits.
-            d.full += q_lora_rank.map_or(h, |r| h + 2 * u64::from(r));
-            d.split += qk;
-            d.full += h + kvl + rope; // kv_a_proj_with_mqa, replicated
-            d.full += kvl; // kv_b reads the latent whole
-            d.split += nh * (u64::from(qk_nope_head_dim) + u64::from(v_head_dim));
-            d.split += nh * u64::from(v_head_dim); // o's input
-            d.full += h; // o's output
+            if let Some(ol) = out_lora {
+                let hd = u64::from(qk_nope_head_dim) + rope;
+                let ql = u64::from(q_lora_rank.unwrap_or(0));
+                let g = u64::from(ol.groups);
+                let r = u64::from(ol.rank);
+                // q_a (rep), q_b (col), wkv (rep), wo_a (col), wo_b (row).
+                d.full += 3 * h + 2 * ql + hd + nh * hd / g;
+                d.split += qk + 2 * g * r;
+                let _ = kvl;
+            } else {
+                // q_a replicated and q_b reading its rank whole, or one q_proj reading h whole;
+                // either way the query heads' output splits.
+                d.full += q_lora_rank.map_or(h, |r| h + 2 * u64::from(r));
+                d.split += qk;
+                d.full += h + kvl + rope; // kv_a_proj_with_mqa, replicated
+                d.full += kvl; // kv_b reads the latent whole
+                d.split += nh * (u64::from(qk_nope_head_dim) + u64::from(v_head_dim));
+                d.split += nh * u64::from(v_head_dim); // o's input
+                d.full += h; // o's output
+            }
         }
-        Attention::GatedDeltaNet { .. } | Attention::Mamba2 { .. } => return d,
+        Attention::GatedDeltaNet { .. }
+        | Attention::KimiDeltaNet { .. }
+        | Attention::Mamba2 { .. } => return d,
         Attention::None => {}
     }
     if mlp
@@ -278,20 +311,71 @@ impl Layer {
     /// the request's peak, one full chunk (`min(c, chunk)`), which SGLang's hybrid pool keeps and
     /// vLLM reaches every chunk before freeing the previous one.
     pub fn eff(&self, c: f64) -> f64 {
-        self.window
+        let e = self
+            .window
             .or(self.chunk)
-            .map_or(c, |w| c.min(f64::from(w)))
+            .map_or(c, |w| c.min(f64::from(w)));
+        e + self.compressed_entries(c)
     }
 
-    /// Tokens of a request at context `c` whose main KV this layer reads and attends to: the
-    /// window, with sparse attention the top-k, and with chunked attention the `c mod chunk`
-    /// tokens of the current chunk.
+    /// Compressed entries stored at context `c`: one per full `ratio` tokens from token 0
+    /// (`Compressor` writes entry `start_pos // ratio` in the checkpoint's `inference/model.py`).
+    #[allow(clippy::cast_precision_loss)]
+    pub fn compressed_entries(&self, c: f64) -> f64 {
+        self.compressed
+            .map_or(0.0, |cr| (c.max(0.0) / f64::from(cr.ratio.max(1))).floor())
+    }
+
+    /// Compressed entries a query at context `c` attends to: the lightning indexer's top-`k`
+    /// entries on CSA layers, every entry on HCA layers, none without a compressor.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn compressed_read_entries(&self, c: f64) -> f64 {
+        self.compressed.map_or(0.0, |_| {
+            let stored = self.compressed_entries(c);
+            match self.topk {
+                Some(k) => stored.min(f64::from(k)),
+                None => stored,
+            }
+        })
+    }
+
+    /// Cached entries of a request at context `c` whose main KV this layer reads and attends to:
+    /// the window in full plus the compressed entries it attends to; without a compressor the
+    /// window/top-k/chunk rule applies.
     pub fn eff_read(&self, c: f64) -> f64 {
         if let Some(k) = self.chunk {
             return c.rem_euclid(f64::from(k));
         }
-        let e = self.eff(c);
-        self.topk.map_or(e, |k| e.min(f64::from(k)))
+        if self.compressed.is_some() {
+            let w = self.window.map_or(c, |w| c.min(f64::from(w)));
+            w + self.compressed_read_entries(c)
+        } else {
+            let e = self.eff(c);
+            self.topk.map_or(e, |k| e.min(f64::from(k)))
+        }
+    }
+
+    /// Indexer keys a query at context `c` scores, in entries of the layer's cache: one per cached
+    /// token for DeepSeek-V3.2; for DeepSeek-V4's CSA layers, one compressed index entry per
+    /// `ratio` tokens beyond the window; 0 where there is no indexer.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn index_read_tokens(&self, c: f64) -> f64 {
+        match self.compressed {
+            Some(_) if self.topk.is_some() => self.compressed_entries(c),
+            Some(_) => 0.0,
+            None => c,
+        }
+    }
+
+    /// KV elements one request stores in this layer at context `c`: main slots (window and
+    /// compressed entries) at `main_kv` elements each, plus the indexer's compressed keys.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn stored_kv_elements(&self, c: f64) -> f64 {
+        if self.compressed.is_some() {
+            self.eff(c) * self.main_kv() as f64 + self.compressed_entries(c) * self.index_kv as f64
+        } else {
+            self.eff(c) * self.kv_elements_per_token as f64
+        }
     }
 
     /// Recurrent-state bytes one request holds in this layer, the SSM state at `ssm_bytes` per
@@ -306,13 +390,6 @@ impl Layer {
         self.kv_elements_per_token - self.index_kv
     }
 
-    fn cap(&self) -> Option<f64> {
-        match (self.window, self.topk) {
-            (Some(w), Some(k)) => Some(f64::from(w.min(k))),
-            (w, k) => w.or(k).map(f64::from),
-        }
-    }
-
     /// Query-key pairs of a prefill chunk of `n` tokens after `c0` cached ones:
     /// `∫₀ⁿ min(c0 + x, cap) dx` with `cap` the window or top-k (`n·c0 + n²/2` without); for
     /// chunked attention `∫₀ⁿ ((c0 + x) mod chunk) dx`.
@@ -320,18 +397,54 @@ impl Layer {
         if let Some(k) = self.chunk {
             // F(t) = ∫₀ᵗ (y mod k) dy = ⌊t/k⌋·k²/2 + (t mod k)²/2.
             let k = f64::from(k);
-            let f = |t: f64| (t / k).floor() * k * k / 2.0 + t.rem_euclid(k).powi(2) / 2.0;
+            let f = |t: f64| (t / k).floor() * k * k / 2.0 + (t % k).powi(2) / 2.0;
             return f(c0 + n) - f(c0);
         }
-        match self.cap() {
-            None => n * c0 + n * n / 2.0,
-            Some(w) if c0 + n <= w => n * c0 + n * n / 2.0,
-            Some(w) if c0 >= w => n * w,
-            Some(w) => {
-                let a = w - c0;
-                a * c0 + a * a / 2.0 + (n - a) * w
-            }
+        if let Some(cr) = self.compressed {
+            let w = f64::from(self.window.unwrap_or(0));
+            let int_min = |t: f64| {
+                if t <= w {
+                    t * t / 2.0
+                } else {
+                    w * w / 2.0 + (t - w) * w
+                }
+            };
+            let r = f64::from(cr.ratio.max(1));
+            let int_floor = |t: f64| {
+                if t <= 0.0 {
+                    return 0.0;
+                }
+                let m = (t / r).floor();
+                r * m * (m - 1.0) / 2.0 + m * (t - m * r)
+            };
+            let int_comp = |t: f64| match self.topk {
+                Some(k) => {
+                    let cap = f64::from(k) * r;
+                    if t <= cap {
+                        int_floor(t)
+                    } else {
+                        int_floor(cap) + f64::from(k) * (t - cap)
+                    }
+                }
+                None => int_floor(t),
+            };
+            return (int_min(c0 + n) - int_min(c0)) + (int_comp(c0 + n) - int_comp(c0));
         }
+        let cap = match (self.window, self.topk) {
+            (Some(w), Some(k)) => Some(f64::from(w.min(k))),
+            (w, k) => w.or(k).map(f64::from),
+        };
+        let Some(w) = cap else {
+            return n * c0 + n * n / 2.0;
+        };
+        if c0 + n <= w {
+            return n * c0 + n * n / 2.0;
+        }
+        if c0 >= w {
+            return n * w;
+        }
+        let a = w - c0;
+        a * c0 + a * a / 2.0 + (n - a) * w
     }
 
     /// Fraction of a non-expert tensor one device of a TP group holds.
@@ -384,6 +497,7 @@ impl Layer {
                     | TensorClass::Expert
                     | TensorClass::SharedExpert
                     | TensorClass::Router
+                    | TensorClass::HashTable
             );
             ffn == (part == Part::Ffn)
         };
@@ -412,6 +526,8 @@ impl Layer {
                 topk: None,
                 index_kv: 0,
                 index_flops: 0,
+                compressed: None,
+                compressed_entry: 0,
                 ssm_state: 0,
                 conv_state: 0,
                 state_flops: 0,
@@ -470,6 +586,7 @@ pub struct Inventory {
     pub draft: Option<std::sync::Arc<Inventory>>,
 }
 
+#[allow(clippy::too_many_lines)]
 fn attention_tensors(a: &Attention, h: u64, out: &mut Vec<Tensor>) -> (u64, u32, u64, u64) {
     let t = |class, params, shard| Tensor {
         class,
@@ -518,6 +635,8 @@ fn attention_tensors(a: &Attention, h: u64, out: &mut Vec<Tensor>) -> (u64, u32,
             qk_nope_head_dim,
             qk_rope_head_dim,
             v_head_dim,
+            out_lora,
+            compressor,
             indexer,
         } => {
             let nh = u64::from(heads);
@@ -534,37 +653,90 @@ fn attention_tensors(a: &Attention, h: u64, out: &mut Vec<Tensor>) -> (u64, u32,
                 u64::from(v_head_dim),
             );
             let kvl = u64::from(kv_lora_rank);
+            if let Some(comp) = compressor {
+                // The compressor's projections run on every token, replicated like the latent
+                // projections (assumed: not read from an engine's source).
+                let (mm, norm) = crate::model::Compressor::params(h, kvl, comp.ratio, comp.overlap);
+                out.push(t(TensorClass::AttnQkv, mm, Shard::Replicate));
+                out.push(t(TensorClass::Norm, norm, Shard::Replicate));
+            }
             if let Some(r) = q_lora_rank {
                 let r = u64::from(r);
                 out.push(t(TensorClass::AttnQkv, h * r, Shard::Replicate));
                 out.push(t(TensorClass::Norm, r, Shard::Replicate));
-                out.push(t(
-                    TensorClass::AttnQkv,
-                    r * nh * (nope + rope),
-                    Shard::Heads,
-                ));
+                let q_proj = if out_lora.is_some() { kvl } else { nope + rope };
+                out.push(t(TensorClass::AttnQkv, r * nh * q_proj, Shard::Heads));
             } else {
-                out.push(t(
-                    TensorClass::AttnQkv,
-                    h * nh * (nope + rope),
-                    Shard::Heads,
-                ));
+                let q_proj = if out_lora.is_some() { kvl } else { nope + rope };
+                out.push(t(TensorClass::AttnQkv, h * nh * q_proj, Shard::Heads));
             }
-            out.push(t(TensorClass::AttnQkv, h * (kvl + rope), Shard::Replicate));
-            out.push(t(TensorClass::Norm, kvl, Shard::Replicate));
-            out.push(t(TensorClass::AttnQkv, kvl * nh * (nope + v), Shard::Heads));
-            out.push(t(TensorClass::AttnOut, nh * v * h, Shard::Heads));
+            let kv_per_token = if let Some(ol) = out_lora {
+                // DeepSeek-V4: one head_dim-wide key/value produced from hidden, with kv_norm
+                // over it and one attention sink per head; output head-major, per group a
+                // column-parallel wo_a (heads/groups × head_dim → o_lora_rank) then a row-parallel
+                // wo_b (groups × o_lora_rank → hidden).
+                let g = u64::from(ol.groups);
+                let r = u64::from(ol.rank);
+                out.push(t(TensorClass::AttnQkv, h * kvl, Shard::Replicate));
+                out.push(t(TensorClass::Norm, kvl, Shard::Replicate));
+                out.push(t(TensorClass::Norm, nh, Shard::Replicate));
+                out.push(t(TensorClass::AttnOut, nh * v * r, Shard::Heads));
+                out.push(t(TensorClass::AttnOut, g * r * h, Shard::Heads));
+                kvl
+            } else {
+                out.push(t(TensorClass::AttnQkv, h * (kvl + rope), Shard::Replicate));
+                out.push(t(TensorClass::Norm, kvl, Shard::Replicate));
+                out.push(t(TensorClass::AttnQkv, kvl * nh * (nope + v), Shard::Heads));
+                out.push(t(TensorClass::AttnOut, nh * v * h, Shard::Heads));
+                kvl + rope
+            };
             (
-                kvl + rope + indexer.map_or(0, |x| u64::from(x.head_dim)),
+                kv_per_token + indexer.map_or(0, |x| u64::from(x.head_dim)),
                 0,
                 2 * nh * (2 * kvl + rope),
                 2 * nh * (nope + rope + v),
             )
         }
         Attention::GatedDeltaNet { .. } => gdn_tensors(a, h, out),
+        Attention::KimiDeltaNet { .. } => kda_tensors(a, h, out),
         Attention::Mamba2 { .. } => mamba2_tensors(a, h, out),
         Attention::None => (0, 0, 0, 0),
     }
+}
+
+/// Kimi Delta Attention weights, sharded as vLLM and SGLang shard them: q/k/v, the f/g up
+/// projections and beta split by heads; the low-rank f_a/g_a down projections are replicated;
+/// the three short convolutions, A_log and dt_bias split by heads, and the gated output norm
+/// over one head is replicated. No KV; the recurrent state shards by heads.
+fn kda_tensors(a: &Attention, h: u64, out: &mut Vec<Tensor>) -> (u64, u32, u64, u64) {
+    let Attention::KimiDeltaNet {
+        heads,
+        head_dim,
+        conv_kernel,
+    } = *a
+    else {
+        return (0, 0, 0, 0);
+    };
+    let t = |class, params, shard| Tensor {
+        class,
+        params,
+        shard,
+        count: 1,
+    };
+    let (nh, d) = (u64::from(heads), u64::from(head_dim));
+    let proj = nh * d;
+    out.push(t(TensorClass::AttnQkv, h * 3 * proj, Shard::Heads));
+    out.push(t(TensorClass::AttnQkv, 2 * h * d, Shard::Replicate));
+    out.push(t(TensorClass::AttnQkv, 2 * d * proj, Shard::Heads));
+    out.push(t(TensorClass::AttnQkv, h * nh, Shard::Heads));
+    out.push(t(
+        TensorClass::Norm,
+        3 * proj * u64::from(conv_kernel) + nh + proj,
+        Shard::Heads,
+    ));
+    out.push(t(TensorClass::Norm, d, Shard::Replicate));
+    out.push(t(TensorClass::AttnOut, proj * h, Shard::Heads));
+    (0, heads, 0, 0)
 }
 
 /// Gated DeltaNet weights. Everything per head splits across TP (vLLM shards the projections,
@@ -680,6 +852,7 @@ fn ffn_tensors(f: &Ffn, h: u64, out: &mut Vec<Tensor>) -> Option<MoeShape> {
             shared_gate,
             scaled_router,
             gated,
+            hash_table,
         } => {
             let e = u64::from(experts);
             let i = u64::from(expert_intermediate);
@@ -711,6 +884,14 @@ fn ffn_tensors(f: &Ffn, h: u64, out: &mut Vec<Tensor>) -> Option<MoeShape> {
                 out.push(Tensor {
                     class: TensorClass::Router,
                     params: h,
+                    shard: Shard::Replicate,
+                    count: 1,
+                });
+            }
+            if let Some(table) = hash_table {
+                out.push(Tensor {
+                    class: TensorClass::HashTable,
+                    params: u64::from(table),
                     shard: Shard::Replicate,
                     count: 1,
                 });
@@ -806,6 +987,7 @@ impl Inventory {
     }
 
     /// Build the inventory from a model spec. O(layers).
+    #[allow(clippy::too_many_lines)]
     pub fn from_spec(spec: &ModelSpec) -> Self {
         let h = u64::from(spec.hidden);
         let mut layers = Vec::new();
@@ -826,6 +1008,7 @@ impl Inventory {
                     Attention::Mla { indexer, .. } => indexer,
                     Attention::Gqa { .. }
                     | Attention::GatedDeltaNet { .. }
+                    | Attention::KimiDeltaNet { .. }
                     | Attention::Mamba2 { .. }
                     | Attention::None => None,
                 };
@@ -866,6 +1049,10 @@ impl Inventory {
                     topk: ix.map(|x| x.topk),
                     index_kv: ix.map_or(0, |x| u64::from(x.head_dim)),
                     index_flops: ix.map_or(0, |x| x.flops_per_context_token()),
+                    compressed: g.compressed,
+                    compressed_entry: g
+                        .compressed
+                        .map_or(0, |c| u64::from(c.width) + u64::from(c.index_width)),
                     ssm_state,
                     conv_state,
                     state_flops: g.attention.state_flops_per_token(),

@@ -6,7 +6,7 @@ What Lamport's numbers can and cannot be trusted for, as of v0.4 (December 2026)
 
 - **Exact:** the mathematics. Parameter counts, the search and the placement are exact, and an independent reference implementation checks the cost model. The [exact parts](#exact-parts) section has the details.
 - **Not yet calibrated by default:** absolute speed. Uncalibrated, predicted times are 39–60% too optimistic against 1,116 published GPU measurements. Use uncalibrated predictions to **compare options on one machine**, not as promises of absolute speed.
-- **Public calibrations** (`calibrations/public/`, [design](design/public-calibration.md)) fit three machine parameters to published vLLM results. Held out by benchmark run, median error is 5–15% on five of six GPUs (29% on MI325X). On a model absent from the fit, it is 8–9% on H100 and H200, and 20–37% on B200 and AMD. Against NVIDIA's and AMD's own published numbers, never fitted, it is 5–17%, down from 36–55%.
+- **Public calibrations** (`calibrations/public/`, [design](design/public-calibration.md)) fit three machine parameters separately to published vLLM and SGLang results. vLLM held-out by benchmark run has median error 5–15% on five of six GPUs (29% on MI325X); on a model absent from the fit, it is 8–9% on H100 and H200, and 20–37% on B200 and AMD. Against NVIDIA's and AMD's own published numbers, never fitted, it is 5–17%, down from 36–55%. The engine-specific files are not cross-engine validated: public measurements currently have no exactly matched vLLM/SGLang workloads for a ranking hit rate.
 - **Holds up for ranking:** the experiments' main findings survive the error sources measured so far, and differences within 10% are reported as ties, not wins.
 - **First runs on real hardware (13 December 2026):** 42 vLLM runs on 1× and 4× H100 SXM, replayed request for request through Lamport's serving simulator. TPOT is within 8% for Llama-3.1-8B (four configurations) and Qwen3-30B-A3B, and 18–41% optimistic for the 1B Gemma-3, whose fixed step cost the calibration underestimates. TP sizes and replicas were ranked correctly, and two planner errors were found and fixed. On NVLink GPUs no plan has yet beaten vLLM's default except by choosing replicas (1.70×, Gemma-3-1B). See [measured on hardware](#measured-on-hardware). Calibrating on your own hardware, with `lamport calibrate`, is still how absolute numbers become trustworthy.
 
@@ -30,6 +30,7 @@ Exact means exact *for the model*. If the model mis-estimates a machine, the pla
 | Llama-70B, 8× H100, TP8, batch 1 | 10.25 ms/token (NVIDIA NIM docs) | 6.52 ms | −36% |
 | Qwen3-30B-A3B, 2× H100, concurrency 60 | 15.35 ms TPOT (third-party blog, vLLM) | 10.53 ms | −31% |
 | Llama-3.1-8B, SN40L ×16 | ~1,100 tok/s (SambaNova, Hot Chips 2024) | 884–1,597 tok/s | −20% to +45%, set by the unknown host overhead per step |
+| DeepSeek-R1, SN40L ×16, batch 1 | 198 tok/s per user, 5.05 ms (SambaNova, Feb 2025; precision not stated) | 5.58 ms at BF16 | +10%; within reach of the machine file's assumed link and host figures, or FP8 ([envelope audit](../experiments/envelope/README.md)) |
 | Llama-3-70B, Corsair, "~2 ms/token" | d-Matrix claim, card count not stated | — | Can't be checked as stated |
 
 **The model is optimistic on GPUs.** The likely causes are:
@@ -37,6 +38,8 @@ Exact means exact *for the model*. If the model mis-estimates a machine, the pla
 - collective latency is set about 10× too low: the 70B gap implies about 20 µs per small all-reduce, against the 2 µs assumed.
 
 Both are parameters `lamport calibrate fit` estimates from measurements. Nothing was tuned to pass these checks.
+
+**SN40L is the exception, and the envelope audit says why.** SambaNova's DeepSeek-R1 figure beats the uncalibrated BF16 model by 10%, where genuine GPU runs are slower than it. Any one of three assumptions closes the gap: the unpublished socket link, the host overhead per step, or FP8 instead of BF16, which removes the spill of weights to DDR. So the gap is a parameter to measure, not a missing term ([details](../experiments/envelope/README.md)).
 
 ## Ranking and comparisons
 

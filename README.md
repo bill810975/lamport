@@ -19,7 +19,7 @@
 
 ---
 
-**Lamport is an open-source deployment planner and hardware sizer for LLM inference, on one machine type or a mix of vendors.** Give it a Hugging Face config, machine files and a workload. For each machine it returns the split across devices and where weights, experts and KV cache live. Across several machine types (say GPUs for prefill and another vendor's accelerator for decode), it decides how many machines of each run prefill, decode or whole requests, where each request's KV goes, and how much each link carries. It writes the exact vLLM or SGLang command, a deployment record for NVIDIA Dynamo or llm-d, and a prediction you can check on your own hardware.
+**Lamport is an open-source LLM inference planner for GPU and accelerator fleets: what runs where, how many machines, and vLLM/SGLang launch settings.** Give it a Hugging Face config, machine files and a workload. It picks each machine's split and where weights, experts and KV cache live, and across machine types, which machines run prefill, decode or whole requests. It writes the launch command, a deployment record for NVIDIA Dynamo or llm-d, and a prediction you can check on your own hardware.
 
 <table>
 <tr>
@@ -165,8 +165,8 @@ uv run lamport plan --model models/qwen3-30b-a3b --machine machines/h100x8-nvlin
 ```
 ```text
 split: tp=4 dp=2 pp=1 ep=True groups=1
-predicted: 4.213 ms/token, 15189 tok/s, 1.01x its split's lower bound (uncalibrated model)
-stage 0 time: memory 65%, sync 9%, overhead 6%, head 1%, host 19%
+predicted: 4.201 ms/token, 15233 tok/s, 1.01x its split's lower bound (uncalibrated model)
+stage 0 time: memory 65%, sync 9%, overhead 6%, head 1%, host 20%
 vllm (realisable; verified against vLLM v0.34.0 (62d4bc3c)), 1 x 8 devices:
   vllm serve models/qwen3-30b-a3b --tensor-parallel-size 4 --data-parallel-size 2 --enable-expert-parallel ...
 ```
@@ -238,7 +238,7 @@ Full options: [CLI reference](https://zenedgex.in/lamport/docs/reference/cli/).
 
 **Under the hood:** a Rust core with a Python CLI and API, checked against an independent NumPy reference to 1e-9 on every change. Planning Kimi-K2 (1T parameters) on 1,024 GPUs takes about 3 s on a laptop. Lamport never compiles kernels and never changes model math. More: [architecture](docs/architecture.md) · [cost model](docs/design/cost-model.md) · [machine files](docs/design/machine-file.md).
 
-**Hardware:** 8× H100, H200, B200, A100, MI300X, MI325X, MI355X · L40S, H100 PCIe · Gaudi 3 · TPU v6e · d-Matrix Corsair · SambaNova SN40L · Tenstorrent Blackhole · FuriosaAI RNGD · Rebellions Rebel100. `lamport detect` writes a file for any NVIDIA or AMD host. [All machines](https://zenedgex.in/lamport/docs/hardware/).
+**Hardware:** 8× H100, H200, B200, A100, MI300X, MI325X, MI355X · L40S, H100 PCIe · Gaudi 3 · TPU v6e · d-Matrix Corsair · SambaNova SN40L · Tenstorrent Blackhole · FuriosaAI RNGD · Rebellions Rebel100 · desktop cards: RTX 4060, 4060 Ti 16GB, 5060 Ti 16GB, 4090, Intel Arc Pro B60. `lamport detect` writes a file for any NVIDIA or AMD host. [All machines](https://zenedgex.in/lamport/docs/hardware/).
 
 **Models:** any Hugging Face config in the Llama, Mistral, Qwen 2/3/3.5/Next, Mixtral, Gemma 2/3, gpt-oss, DeepSeek V2/V3 and Kimi-K2 families, including MoE, MLA, sliding-window and linear attention.
 
